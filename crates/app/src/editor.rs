@@ -184,6 +184,7 @@ impl Editor {
             placement: None,
         };
         nibshot_win::agent::set_aids(editor.settings.aids);
+        editor.apply_tray_icon(cx);
         editor.apply_hotkey(cx);
         if let Some(path) = file {
             editor.open_path(path, cx);

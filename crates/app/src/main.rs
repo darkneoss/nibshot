@@ -20,7 +20,7 @@ const APP_NAME: &str = "Nibshot";
 
 fn main() {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
-    let mut hidden = args.iter().any(|a| a == autostart::HIDDEN);
+    let mut hidden = args.iter().any(|a| a == autostart::HIDDEN) || autostart::opened_by_windows();
     args.retain(|a| a != autostart::HIDDEN);
     // Permite «Abrir con…» y soltar una imagen sobre el ejecutable.
     let file = args.into_iter().next().map(PathBuf::from);

@@ -53,8 +53,13 @@ const CAPTURE: u32 = WM_APP + 2;
 const SET_HOTKEY: u32 = WM_APP + 3;
 const NOTIFY: u32 = WM_APP + 4;
 const STOP: u32 = WM_APP + 5;
+const SHOW_ICON: u32 = WM_APP + 6;
 
 const HOTKEY_ID: i32 = 1;
+
+/// Sin icono no hay avisos: se pone este rato, en milisegundos, y se vuelve a quitar.
+const NOTICE_TIMER: usize = 1;
+const NOTICE_TIME: u32 = 15_000;
 
 /// Lo que tarda en desvanecerse el menú de la bandeja, para que no salga en la captura.
 const MENU_FADE: Duration = Duration::from_millis(250);
@@ -84,6 +89,8 @@ struct State {
     send: Box<dyn Fn(Event)>,
     hotkey: Cell<Option<Hotkey>>,
     capturing: Cell<bool>,
+    /// Si el usuario quiere el icono a la vista.
+    icon: Cell<bool>,
     /// Explorer lo avisa al reiniciarse: hay que volver a poner el icono.
     taskbar_created: u32,
 }
@@ -107,6 +114,11 @@ impl Agent {
     pub fn set_hotkey(self, hotkey: Option<Hotkey>) -> bool {
         let pointer = hotkey.as_ref().map_or(std::ptr::null(), |h| h as *const _);
         self.send(SET_HOTKEY, 0, pointer as isize) != 0
+    }
+
+    /// Pone o quita el icono. Empieza quitado, para que no parpadee si no se quiere.
+    pub fn show_icon(self, show: bool) {
+        self.send(SHOW_ICON, show.into(), 0);
     }
 
     pub fn notify(self, title: &str, text: &str) {
@@ -227,6 +239,7 @@ fn create(name: &'static str, class: &HSTRING, send: Box<dyn Fn(Event)>) -> Resu
                 send,
                 hotkey: Cell::new(None),
                 capturing: Cell::new(false),
+                icon: Cell::new(false),
                 taskbar_created,
             });
         });
@@ -252,7 +265,6 @@ fn create(name: &'static str, class: &HSTRING, send: Box<dyn Fn(Event)>) -> Resu
             Some(instance),
             None,
         )?;
-        add_icon(window, name);
         Ok(window)
     }
 }
@@ -289,6 +301,12 @@ fn add_icon(window: HWND, name: &str) {
             None => LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
         };
         let _ = Shell_NotifyIconW(NIM_ADD, &data);
+    }
+}
+
+fn remove_icon(window: HWND) {
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(window));
     }
 }
 
@@ -412,7 +430,13 @@ fn show_menu(window: HWND, state: &State) -> Result<()> {
     Ok(())
 }
 
-fn handle(window: HWND, message: u32, lparam: LPARAM, state: &State) -> Option<LRESULT> {
+fn handle(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    state: &State,
+) -> Option<LRESULT> {
     match message {
         TRAY => match lparam.0 as u32 & 0xFFFF {
             WM_LBUTTONUP => (state.send)(Event::Open(None)),
@@ -432,6 +456,10 @@ fn handle(window: HWND, message: u32, lparam: LPARAM, state: &State) -> Option<L
             else {
                 return Some(LRESULT(0));
             };
+            if !state.icon.get() {
+                add_icon(window, state.name);
+                unsafe { SetTimer(Some(window), NOTICE_TIMER, NOTICE_TIME, None) };
+            }
             let mut data = icon_data(window);
             data.uFlags = NIF_INFO;
             data.dwInfoFlags = NIIF_USER | NIIF_NOSOUND;
@@ -452,12 +480,35 @@ fn handle(window: HWND, message: u32, lparam: LPARAM, state: &State) -> Option<L
             (state.send)(Event::Open(file));
             return Some(LRESULT(1));
         }
+        SHOW_ICON => {
+            let show = wparam.0 != 0;
+            // Si no cambia, no tocarlo: puede estar puesto por un aviso.
+            if state.icon.replace(show) != show {
+                if show {
+                    add_icon(window, state.name);
+                } else {
+                    remove_icon(window);
+                }
+            }
+        }
+        WM_TIMER if wparam.0 == NOTICE_TIMER => {
+            unsafe {
+                let _ = KillTimer(Some(window), NOTICE_TIMER);
+            }
+            if !state.icon.get() {
+                remove_icon(window);
+            }
+        }
         STOP => unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(window));
+            remove_icon(window);
             change_hotkey(window, state, None);
             PostQuitMessage(0);
         },
-        _ if message == state.taskbar_created => add_icon(window, state.name),
+        _ if message == state.taskbar_created => {
+            if state.icon.get() {
+                add_icon(window, state.name);
+            }
+        }
         _ => return None,
     }
     Some(LRESULT(0))
@@ -470,6 +521,6 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     STATE
-        .with(|state| handle(window, message, lparam, state.get()?))
+        .with(|state| handle(window, message, wparam, lparam, state.get()?))
         .unwrap_or_else(|| unsafe { DefWindowProcW(window, message, wparam, lparam) })
 }

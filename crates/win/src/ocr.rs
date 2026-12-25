@@ -6,25 +6,14 @@ use image::{RgbaImage, imageops};
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 
 /// Hasta este lado se amplía al doble: la letra de pantalla es pequeña para el OCR.
 const SMALL: u32 = 2600;
 
 /// Devuelve el texto por líneas, vacío si no hay. Tarda: llamar en segundo plano.
 pub fn read(image: &RgbaImage) -> Result<String> {
-    // En un hilo propio, para no cambiar cómo usa COM el que nos llama.
-    std::thread::scope(|scope| {
-        let reader = scope.spawn(|| unsafe {
-            RoInitialize(RO_INIT_MULTITHREADED)?;
-            let text = recognize(image);
-            RoUninitialize();
-            text
-        });
-        reader
-            .join()
-            .map_err(|_| anyhow!(t("el lector de texto falló", "the text reader failed")))?
-    })
+    crate::package::with_winrt(|| recognize(image))
+        .ok_or_else(|| anyhow!(t("el lector de texto falló", "the text reader failed")))?
 }
 
 fn recognize(image: &RgbaImage) -> Result<String> {

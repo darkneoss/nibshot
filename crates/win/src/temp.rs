@@ -10,7 +10,7 @@ use anyhow::Result;
 const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn root() -> PathBuf {
-    std::env::temp_dir().join("Nibshot-arrastre")
+    crate::package::temp_folder().join("Nibshot-arrastre")
 }
 
 pub fn write(file_name: &str, bytes: &[u8]) -> Result<PathBuf> {

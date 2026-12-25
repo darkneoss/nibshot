@@ -10,6 +10,7 @@ pub mod drag;
 pub mod hotkey;
 pub mod lang;
 pub mod ocr;
+pub mod package;
 pub mod temp;
 pub mod window;
 

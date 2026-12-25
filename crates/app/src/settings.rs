@@ -38,6 +38,8 @@ pub struct Settings {
     pub close_on_copy: bool,
     /// Al cerrar la ventana, seguir en la bandeja.
     pub background: bool,
+    /// Icono de la bandeja a la vista. Sin él, todo lo demás sigue igual.
+    pub tray_icon: bool,
     /// Ya se explicó que sigue en la bandeja.
     pub told_background: bool,
 }
@@ -73,6 +75,7 @@ impl Default for Settings {
             aids: Aids::default(),
             close_on_copy: true,
             background: true,
+            tray_icon: true,
             told_background: false,
         }
     }
@@ -184,6 +187,7 @@ mod tests {
                 jpg_quality: 100,
                 close_on_copy: false,
                 background: false,
+                tray_icon: false,
                 aids: Aids {
                     lens: 0,
                     axes: false,

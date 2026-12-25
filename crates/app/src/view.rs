@@ -399,7 +399,7 @@ impl Editor {
         let settings = &self.settings;
         let section = |label: &'static str| {
             div()
-                .mt_4()
+                .mt_3()
                 .mb(px(6.))
                 .text_xs()
                 .text_color(rgba(TEXT_DIM))
@@ -448,7 +448,7 @@ impl Editor {
         let row = |id: &'static str, title: &'static str, help: &'static str, on: bool| {
             div()
                 .id(id)
-                .py_2()
+                .py_1()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -579,6 +579,18 @@ impl Editor {
                 .on_click(
                     cx.listener(move |this, _, _, cx| this.set(|s| s.background = !background, cx)),
                 ),
+            )
+            .child(
+                row(
+                    "icono",
+                    t("Icono en la bandeja", "Tray icon"),
+                    t(
+                        "Sin él, abre Nibshot desde Inicio",
+                        "Without it, open Nibshot from Start",
+                    ),
+                    settings.tray_icon,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_tray_icon(cx))),
             )
             .child(
                 row(

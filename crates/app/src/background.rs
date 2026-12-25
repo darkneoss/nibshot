@@ -169,6 +169,7 @@ impl Editor {
             cx,
         );
         agent::set_aids(self.settings.aids);
+        self.apply_tray_icon(cx);
         self.apply_hotkey(cx);
     }
 
@@ -186,6 +187,19 @@ impl Editor {
         }
         self.autostart = autostart::is_on(APP_NAME);
         cx.notify();
+    }
+
+    pub(crate) fn toggle_tray_icon(&mut self, cx: &mut Context<Self>) {
+        self.set(|s| s.tray_icon = !s.tray_icon, cx);
+        self.apply_tray_icon(cx);
+    }
+
+    /// Pone o quita el icono según las preferencias.
+    pub(crate) fn apply_tray_icon(&self, cx: &mut Context<Self>) {
+        let Some(agent) = self.agent else { return };
+        let show = self.settings.tray_icon;
+        cx.background_spawn(async move { agent.show_icon(show) })
+            .detach();
     }
 
     /// Activa el atajo de las preferencias.
@@ -273,11 +287,18 @@ impl Editor {
         self.rest();
         if !self.settings.told_background {
             self.set(|s| s.told_background = true, cx);
-            let text = tr!(
-                "Pulsa {} para capturar, o haz clic en este icono para abrirlo.",
-                "Press {} to capture, or click this icon to open it.",
-                self.settings.hotkey.label()
-            );
+            let hotkey = self.settings.hotkey.label();
+            let text = if self.settings.tray_icon {
+                tr!(
+                    "Pulsa {hotkey} para capturar, o haz clic en este icono para abrirlo.",
+                    "Press {hotkey} to capture, or click this icon to open it."
+                )
+            } else {
+                tr!(
+                    "Pulsa {hotkey} para capturar, o ábrelo desde el menú Inicio.",
+                    "Press {hotkey} to capture, or open it from the Start menu."
+                )
+            };
             cx.background_spawn(async move {
                 agent.notify(
                     &tr!("{APP_NAME} sigue aquí", "{APP_NAME} is still here"),
