@@ -1,0 +1,11 @@
+[package]
+name = "nibshot-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+rustybuzz = "0.20"
+tiny-skia = "0.11"
