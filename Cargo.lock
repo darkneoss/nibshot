@@ -2750,7 +2750,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nibshot"
-version = "1.0.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2768,7 +2768,7 @@ dependencies = [
 
 [[package]]
 name = "nibshot-core"
-version = "1.0.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "image",
@@ -2778,10 +2778,11 @@ dependencies = [
 
 [[package]]
 name = "nibshot-win"
-version = "1.0.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "image",
+ "nibshot-core",
  "serde",
  "windows 0.62.2",
  "windows-core 0.62.2",

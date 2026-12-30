@@ -1,5 +1,6 @@
 //! Aspecto de la ventana. Lo que hace cada cosa está en `editor`.
 
+use nibshot_win::agent::Kind;
 use nibshot_win::lang::t;
 use nibshot_win::tr;
 use std::time::Duration;
@@ -7,15 +8,19 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt, AnyView, App, BorderStyle, Bounds, BoxShadow, Context, CursorStyle,
     DispatchPhase, Div, ElementInputHandler, ExternalPaths, FontWeight, IntoElement, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Pixels, Render, SharedString, Stateful, Window,
-    WindowControlArea, canvas, div, ease_out_quint, fill, img, outline, point, prelude::*, px,
-    rgba, size, svg,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Render, SharedString, Stateful,
+    Window, WindowControlArea, canvas, div, ease_out_quint, fill, img, outline, point, prelude::*,
+    px, rgba, size, svg,
 };
-use nibshot_core::{ArrowStyle, Color, HideStyle, Point, TextStyle, Tool};
+use nibshot_core::{ArrowStyle, Color, HideStyle, Point, Shape, StampKind, TextStyle, Tool};
 
 use crate::APP_NAME;
-use crate::canvas::Picture;
-use crate::editor::{Action, CROP_GROUP, Editor, GROUPS, Mode, SELECT_GROUP, TEXT_GROUP, WIDTHS};
+use crate::canvas::{Canvas, Picture};
+use crate::editor::{
+    ARROW_GROUP, Action, CROP_GROUP, Editor, GROUPS, HIDE_GROUP, Mode, TEXT_GROUP, WIDTHS,
+    ZOOM_STEP,
+};
+use crate::keys::{self, Command};
 use crate::settings::{BORDERS, QUALITIES};
 use crate::theme::*;
 
@@ -26,7 +31,7 @@ fn group_name(group: usize) -> &'static str {
         2 => t("Texto", "Text"),
         3 => t("Formas", "Shapes"),
         4 => t("Dibujo", "Drawing"),
-        5 => t("Contador", "Counter"),
+        5 => t("Contador y sellos", "Counter and stamps"),
         6 => t("Ocultar", "Hide"),
         _ => t("Recortar", "Crop"),
     }
@@ -52,11 +57,59 @@ fn mode_info(mode: Mode) -> (&'static str, &'static str) {
             Tool::Pencil => ("lapiz", t("Mano alzada", "Freehand")),
             Tool::Marker => ("marcador", t("Resaltador", "Highlighter")),
             Tool::Counter => ("contador", t("Contador", "Counter")),
+            Tool::Stamp(StampKind::Check) => ("sello-visto", t("Correcto", "Check")),
+            Tool::Stamp(StampKind::Cross) => ("sello-cruz", t("Incorrecto", "Cross")),
+            Tool::Stamp(StampKind::Question) => ("sello-duda", t("Duda", "Question")),
+            Tool::Stamp(StampKind::Warning) => ("sello-aviso", t("Atención", "Attention")),
+            Tool::Stamp(StampKind::Star) => ("sello-estrella", t("Estrella", "Star")),
+            Tool::Stamp(StampKind::Heart) => ("sello-corazon", t("Corazón", "Heart")),
             Tool::Hide(HideStyle::Pixelate) => ("pixelado", t("Pixelar", "Pixelate")),
             Tool::Hide(HideStyle::Blur) => ("desenfoque", t("Desenfocar", "Blur")),
             Tool::Hide(HideStyle::Solid) => ("tapado", t("Tapar del todo", "Solid cover")),
+            Tool::Erase => ("borrador", t("Borrador inteligente", "Smart eraser")),
         },
     }
+}
+
+/// El nombre de una acción en la lista de atajos.
+pub(crate) fn command_name(command: Command) -> String {
+    match command {
+        Command::Capture(Kind::Image) => t("Capturar pantalla", "Capture screen"),
+        Command::Capture(Kind::Scroll) => t("Capturar con desplazamiento", "Scrolling capture"),
+        Command::Capture(Kind::Video) => t("Grabar video", "Record video"),
+        Command::Tool(mode) => {
+            let (_, name) = mode_info(mode);
+            return match mode {
+                Mode::Draw(Tool::Arrow(_)) => {
+                    format!("{}: {}", t("Flecha", "Arrow"), name.to_lowercase())
+                }
+                Mode::Draw(Tool::Text(_)) => {
+                    format!("{}: {}", t("Texto", "Text"), name.to_lowercase())
+                }
+                Mode::Draw(Tool::Stamp(_)) => {
+                    format!("{}: {}", t("Sello", "Stamp"), name.to_lowercase())
+                }
+                Mode::Draw(Tool::FilledRect) => t("Recuadro relleno", "Filled rectangle").into(),
+                _ => name.into(),
+            };
+        }
+        Command::Arrow => t("Flecha: última usada", "Arrow: last used"),
+        Command::Text => t("Texto: último estilo usado", "Text: last style used"),
+        Command::Open => t("Abrir imagen", "Open image"),
+        Command::Paste => t("Pegar", "Paste"),
+        Command::Save => t("Guardar", "Save"),
+        Command::Copy => t("Copiar el resultado", "Copy the result"),
+        Command::Undo => t("Deshacer", "Undo"),
+        Command::Redo => t("Rehacer", "Redo"),
+        Command::Delete => t("Borrar lo seleccionado", "Delete the selection"),
+        Command::ReadText => t("Copiar texto de la imagen", "Copy text from the image"),
+        Command::FindPrivate => t("Buscar datos privados", "Find private data"),
+        Command::ZoomIn => t("Acercar", "Zoom in"),
+        Command::ZoomOut => t("Alejar", "Zoom out"),
+        Command::RealSize => t("Tamaño real", "Actual size"),
+        Command::Fit => t("Ver entera", "Fit in the window"),
+    }
+    .into()
 }
 
 fn color_name(color: Color) -> &'static str {
@@ -187,7 +240,7 @@ fn switch(on: bool) -> Div {
         .child(div().size(px(14.)).rounded_full().bg(rgba(RAISED)))
 }
 
-fn key_cap(label: &'static str) -> Div {
+fn key_cap(label: impl Into<SharedString>) -> Div {
     div()
         .px_2()
         .py(px(3.))
@@ -198,19 +251,34 @@ fn key_cap(label: &'static str) -> Div {
         .shadow(vec![shadow(1., 2., 0x1A)])
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
-        .child(label)
+        .child(label.into())
 }
 
 impl Editor {
+    fn can_record(&self) -> bool {
+        self.agent.is_some() && nibshot_win::video::available()
+    }
+
     fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let ready = self.document.is_some();
+        let is_image = self.document.is_some();
+        let ready = is_image || self.video.is_some();
         let copy_tip = if self.settings.close_on_copy {
             t("Copiar y cerrar", "Copy and close")
         } else {
             t("Copiar el resultado", "Copy the result")
         };
         let (can_undo, can_redo) = (self.can_undo(), self.can_redo());
-        let hotkey = self.hotkey_works.then(|| self.settings.hotkey.label());
+        let copying = self.reading.is_some() && !self.is_hiding();
+        let keys = |command| self.settings.keys_label(command);
+        // Con una captura ya empezada, estas letras también sirven.
+        let capture_keys = |kind: Kind, letter: &'static str| {
+            let works = self.hotkeys_work[kind as usize];
+            let label = keys(Command::Capture(kind));
+            if works && !label.is_empty() {
+                return label;
+            }
+            letter.into()
+        };
 
         div()
             .h(px(46.))
@@ -242,41 +310,66 @@ impl Editor {
                 icon_button("capturar", self.agent.is_some())
                     .tooltip(tip(
                         t("Capturar pantalla", "Capture screen"),
-                        hotkey.unwrap_or_default(),
+                        capture_keys(Kind::Image, ""),
                     ))
-                    .on_click(cx.listener(|this, _, _, cx| this.capture_screen(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.capture_screen(Kind::Image, cx))),
+            )
+            .child(
+                icon_button("capturar-largo", self.agent.is_some())
+                    .tooltip(tip(
+                        t("Capturar con desplazamiento", "Scrolling capture"),
+                        capture_keys(Kind::Scroll, t("D al capturar", "D while capturing")),
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.capture_screen(Kind::Scroll, cx))),
+            )
+            .child(
+                icon_button("grabar", self.can_record())
+                    .tooltip(tip(
+                        t("Grabar video sin sonido", "Record video without sound"),
+                        capture_keys(Kind::Video, t("V al capturar", "V while capturing")),
+                    ))
+                    .when(self.can_record(), |d| {
+                        d.on_click(cx.listener(|this, _, _, cx| {
+                            this.capture_screen(Kind::Video, cx);
+                        }))
+                    }),
             )
             .child(
                 icon_button("abrir", true)
-                    .tooltip(tip(t("Abrir imagen", "Open image"), "Ctrl+O"))
+                    .tooltip(tip(t("Abrir imagen", "Open image"), keys(Command::Open)))
                     .on_click(cx.listener(|this, _, _, cx| this.choose_file(cx))),
             )
             .child(
                 icon_button("guardar", ready)
-                    .tooltip(tip(t("Guardar", "Save"), "Ctrl+S"))
+                    .tooltip(tip(t("Guardar", "Save"), keys(Command::Save)))
                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
             )
             .child(vertical_line())
             .child(
                 icon_button("deshacer", can_undo)
-                    .tooltip(tip(t("Deshacer", "Undo"), "Ctrl+Z"))
+                    .tooltip(tip(t("Deshacer", "Undo"), keys(Command::Undo)))
                     .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
             )
             .child(
                 icon_button("rehacer", can_redo)
-                    .tooltip(tip(t("Rehacer", "Redo"), "Ctrl+Y"))
+                    .tooltip(tip(t("Rehacer", "Redo"), keys(Command::Redo)))
                     .on_click(cx.listener(|this, _, _, cx| this.redo(cx))),
             )
             .child(drag_space())
             .children(self.text_bar(cx))
             .child(drag_space())
             .child(
-                icon_button("leer-texto", ready)
+                icon_button("leer-texto", is_image)
+                    .when(copying, |d| d.bg(rgba(PRESSED)))
                     .tooltip(tip(
-                        t("Copiar el texto de la imagen", "Copy the text in the image"),
-                        t("Ctrl+Mayús+C", "Ctrl+Shift+C"),
+                        if copying {
+                            t("Copiar todo el texto", "Copy all the text")
+                        } else {
+                            t("Copiar texto de la imagen", "Copy text from the image")
+                        },
+                        keys(Command::ReadText),
                     ))
-                    .on_click(cx.listener(|this, _, _, cx| this.copy_text(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.read_text(cx))),
             )
             .child(
                 icon_button("ajustes", true)
@@ -301,7 +394,7 @@ impl Editor {
                     .when(ready, |d| d.hover(|s| s.bg(rgba(INK_HOVER))))
                     .child(icon("copiar", 16., if ready { ON_INK } else { TEXT_OFF }))
                     .child(t("Copiar", "Copy"))
-                    .tooltip(tip(copy_tip, "Ctrl+C"))
+                    .tooltip(tip(copy_tip, keys(Command::Copy)))
                     .on_click(cx.listener(|this, _, window, cx| this.copy(window, cx))),
             )
             .child(window_button(
@@ -395,7 +488,7 @@ impl Editor {
         )
     }
 
-    fn settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn preferences(&self, cx: &mut Context<Self>) -> Div {
         let settings = &self.settings;
         let section = |label: &'static str| {
             div()
@@ -460,49 +553,67 @@ impl Editor {
                 )
                 .child(switch(on))
         };
-        let hotkey = div()
-            .id("atajo")
-            .h(px(34.))
+        let shortcuts = div()
+            .id("atajos")
+            .mt_3()
+            .h(px(38.))
             .px_3()
             .flex()
             .items_center()
             .justify_between()
             .rounded_lg()
             .border_1()
-            .border_color(rgba(if self.recording { ACCENT } else { LINE }))
+            .border_color(rgba(LINE))
             .bg(rgba(RAISED))
             .hover(|s| s.border_color(rgba(ACCENT)))
-            .child(if self.recording {
-                t("Pulsa las teclas…", "Press the keys…").to_string()
-            } else {
-                settings.hotkey.label()
-            })
+            .child(t("Atajos de teclado", "Keyboard shortcuts"))
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(if self.hotkey_works { TEXT_DIM } else { CLOSE }))
-                    .child(match (self.recording, self.hotkey_works) {
-                        (true, _) => t("Esc: cancelar", "Esc: cancel"),
-                        (_, true) => t("Cambiar", "Change"),
-                        (_, false) => t("No disponible", "Not available"),
-                    }),
+                    .text_color(rgba(TEXT_DIM))
+                    .child(t("Ver y cambiar ›", "View and change ›")),
             )
-            .on_click(cx.listener(|this, _, _, cx| this.record_hotkey(cx)));
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.keys_open = true;
+                cx.notify();
+            }));
+        let folder = settings.copies_folder().unwrap_or_default();
+        let small = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .px_2()
+                .py(px(3.))
+                .rounded_md()
+                .bg(rgba(HOVER))
+                .hover(|s| s.bg(rgba(PRESSED)))
+                .child(label)
+        };
+        let copies = div()
+            .mb_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(folder.display().to_string()),
+            )
+            .child(
+                small("abrir-copias", t("Abrir", "Open"))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_copies_folder(cx))),
+            )
+            .child(
+                small("cambiar-copias", t("Cambiar", "Change"))
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_copies_folder(cx))),
+            );
         let (background, close_on_copy) = (settings.background, settings.close_on_copy);
+        let hide_on_drag = settings.hide_on_drag;
 
-        let panel = div()
-            .absolute()
-            .top(px(52.))
-            .right(px(150.))
-            .w(px(310.))
-            .p_4()
-            .rounded_xl()
-            .bg(rgba(CHROME))
-            .border_1()
-            .border_color(rgba(LINE))
-            .shadow(vec![shadow(1., 3., 0x20), shadow(12., 40., 0x4A)])
-            .text_sm()
-            .occlude()
+        div()
             .child(
                 div()
                     .text_base()
@@ -520,8 +631,7 @@ impl Editor {
                     .when(!settings.jpg, |d| d.opacity(0.5))
                     .children(qualities),
             )
-            .child(section(t("Atajo para capturar", "Capture shortcut")))
-            .child(hotkey)
+            .child(shortcuts)
             .child(div().h(px(10.)))
             .child(
                 row(
@@ -540,8 +650,8 @@ impl Editor {
                     "copiar-cerrar",
                     t("Cerrar al copiar", "Close after copying"),
                     t(
-                        "Con Ctrl+C o el botón Copiar",
-                        "With Ctrl+C or the Copy button",
+                        "Con el atajo o el botón Copiar",
+                        "With the shortcut or the Copy button",
                     ),
                     close_on_copy,
                 )
@@ -549,6 +659,33 @@ impl Editor {
                     this.set(|s| s.close_on_copy = !close_on_copy, cx);
                 })),
             )
+            .child(
+                row(
+                    "arrastrar-ocultar",
+                    t("Ocultar al arrastrar", "Hide while dragging"),
+                    t(
+                        "Vuelve si cancelas el arrastre",
+                        "Comes back if you cancel the drag",
+                    ),
+                    hide_on_drag,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set(|s| s.hide_on_drag = !hide_on_drag, cx);
+                })),
+            )
+            .child(
+                row(
+                    "copias",
+                    t("Guardar una copia de todo", "Keep a copy of everything"),
+                    t(
+                        "Cada captura y video, ya terminados",
+                        "Every capture and video, once finished",
+                    ),
+                    settings.keep_copies,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_copies(cx))),
+            )
+            .when(settings.keep_copies, |d| d.child(copies))
             .child(
                 row(
                     "recordar",
@@ -623,7 +760,167 @@ impl Editor {
                             .child(t("Restablecer", "Reset"))
                             .on_click(cx.listener(|this, _, _, cx| this.reset_settings(cx))),
                     ),
-            );
+            )
+    }
+
+    /// Todos los atajos; un clic en uno espera las teclas nuevas.
+    fn keys_list(&self, cx: &mut Context<Self>) -> Div {
+        let title = |label: &'static str| {
+            div()
+                .mt_3()
+                .mb_1()
+                .text_xs()
+                .text_color(rgba(TEXT_DIM))
+                .child(label)
+        };
+        let row = |command: Command| {
+            let waiting = self.recording == Some(command);
+            let keys = self.settings.keys_label(command);
+            let works = match command {
+                Command::Capture(kind) => self.hotkeys_work[kind as usize],
+                _ => true,
+            };
+            let cap = if waiting {
+                key_cap(t("Pulsa las teclas…", "Press the keys…")).border_color(rgba(ACCENT))
+            } else if keys.is_empty() {
+                div().px_2().text_color(rgba(TEXT_OFF)).child("—")
+            } else {
+                key_cap(keys)
+            };
+            div()
+                .id(SharedString::from(command.id()))
+                .h(px(32.))
+                .px_2()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .rounded_md()
+                .hover(|s| s.bg(rgba(HOVER)))
+                .child(command_name(command))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(!works && !waiting, |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(CLOSE))
+                                    .child(t("Ocupado", "In use")),
+                            )
+                        })
+                        .child(cap),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.record_keys(command, cx)))
+        };
+        let captures = keys::CAPTURES
+            .into_iter()
+            .filter(|c| *c != Command::Capture(Kind::Video) || self.can_record());
+        // Los avisos de la ventana quedarían detrás del panel.
+        let warned = self.message.is_some();
+        let help = self.message.clone().unwrap_or_else(|| {
+            if self.recording.is_some() {
+                t(
+                    "Retroceso: sin atajo · Esc: cancelar",
+                    "Backspace: none · Esc: cancel",
+                )
+            } else {
+                t("Haz clic en uno para cambiarlo", "Click one to change it")
+            }
+            .into()
+        });
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .hover(|s| s.bg(rgba(HOVER)))
+                .child(label)
+        };
+        div()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(button("volver", "‹").text_base().on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.keys_open = false;
+                            this.recording = None;
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t("Atajos de teclado", "Keyboard shortcuts")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("lista-atajos")
+                    .h(px(500.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .child(title(t("Desde cualquier programa", "From any app")))
+                    .children(captures.map(row).collect::<Vec<_>>())
+                    .child(title(t("En el editor", "In the editor")))
+                    .children(keys::ACTIONS.map(row))
+                    .child(title(t(
+                        "Herramientas (del 1 al 8, siempre)",
+                        "Tools (1 to 8 always work)",
+                    )))
+                    .children(keys::tools().map(row).collect::<Vec<_>>()),
+            )
+            .child(div().h(px(1.)).my_2().bg(rgba(LINE)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgba(if warned { TEXT } else { TEXT_DIM }))
+                            .child(help),
+                    )
+                    .child(
+                        button("restablecer-atajos", t("Restablecer", "Reset"))
+                            .on_click(cx.listener(|this, _, _, cx| this.reset_keys(cx))),
+                    ),
+            )
+    }
+
+    fn settings_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let content = if self.keys_open {
+            self.keys_list(cx)
+        } else {
+            self.preferences(cx)
+        };
+        // En una ventana baja, el panel se desplaza.
+        let room = window.viewport_size().height - px(64.);
+        let panel = content
+            .id("preferencias")
+            .max_h(room)
+            .overflow_y_scroll()
+            .absolute()
+            .top(px(52.))
+            .right(px(150.))
+            .w(px(if self.keys_open { 380. } else { 310. }))
+            .p_4()
+            .rounded_xl()
+            .bg(rgba(CHROME))
+            .border_1()
+            .border_color(rgba(LINE))
+            .shadow(vec![shadow(1., 3., 0x20), shadow(12., 40., 0x4A)])
+            .text_sm()
+            .occlude();
         // Un clic en cualquier otro sitio solo cierra el panel.
         div()
             .absolute()
@@ -680,7 +977,17 @@ impl Editor {
                 .on_click(cx.listener(|this, _, _, cx| this.start_naming(cx)))
         };
         let jpg = self.settings.jpg;
-        div().flex().items_center().gap_1().child(field).child(
+        let row = div().flex().items_center().gap_1().child(field);
+        if self.video.is_some() {
+            return row.child(
+                div()
+                    .px_2()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgba(TEXT))
+                    .child("MP4"),
+            );
+        }
+        row.child(
             div()
                 .id("extension")
                 .h(px(24.))
@@ -737,10 +1044,17 @@ impl Editor {
                     )
                 })
                 .when(self.menu.is_none(), |d| {
-                    let key = if i == SELECT_GROUP {
-                        t("1 o Esc", "1 or Esc").into()
-                    } else {
-                        (i + 1).to_string()
+                    let mode = modes[self.settings.drawing.variants[i]];
+                    let command = match i {
+                        ARROW_GROUP => Command::Arrow,
+                        TEXT_GROUP => Command::Text,
+                        _ => Command::Tool(mode),
+                    };
+                    let own = self.settings.keys_label(command);
+                    let number = i + 1;
+                    let key = match own.as_str() {
+                        "" => number.to_string(),
+                        own => tr!("{own} o {number}", "{own} or {number}"),
                     };
                     d.tooltip(tip(group_name(i), key))
                 })
@@ -810,29 +1124,118 @@ impl Editor {
             .child(div().flex().flex_col().gap(px(2.)).children(widths))
     }
 
-    /// Variantes del grupo desplegado, junto a su botón.
-    fn menu_panel(&self, group: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let row = |id: usize, name: &'static str, label: &'static str, selected: bool| {
+    fn is_hiding(&self) -> bool {
+        self.reading.as_ref().is_some_and(|r| r.hiding.is_some())
+    }
+
+    /// Lo encontrado al buscar datos privados, para revisarlo antes de taparlo.
+    fn hiding_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let reading = self.reading.as_ref()?;
+        let title = match reading.hiding.as_ref()?.found.len() {
+            0 => t("No reconocí datos privados", "No private data recognized").to_string(),
+            1 => t("Encontré 1 posible dato", "Found 1 possible item").to_string(),
+            n => tr!("Encontré {n} posibles datos", "Found {n} possible items"),
+        };
+        let ready = !reading.chosen.is_empty();
+        let button = |id: &'static str, label: &'static str| {
             div()
-                .id(("variante", id))
-                .h(px(38.))
-                .pl_2()
-                .pr_5()
+                .id(id)
+                .h(px(30.))
+                .px_3()
                 .flex()
+                .flex_none()
                 .items_center()
-                .gap_3()
                 .rounded_md()
-                .text_sm()
-                .map(|d| {
-                    if selected {
-                        d.bg(rgba(HOVER)).font_weight(FontWeight::SEMIBOLD)
-                    } else {
-                        d.hover(|s| s.bg(rgba(HOVER)))
-                    }
-                })
-                .child(icon(name, 20., TEXT))
                 .child(label)
         };
+        let bar = div()
+            .occlude()
+            .pl_4()
+            .pr_2()
+            .py_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_lg()
+            .bg(rgba(INK))
+            .shadow(vec![shadow(6., 20., 0x50)])
+            .text_sm()
+            .text_color(rgba(ON_INK))
+            .child(
+                div()
+                    .mr_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(div().text_xs().opacity(0.75).child(t(
+                        "Clic en una palabra para ponerla o quitarla. Lo que no está en amarillo no lo pude leer",
+                        "Click a word to add or remove it. Anything not in yellow could not be read",
+                    ))),
+            )
+            .child(
+                button("no-ocultar", t("Cancelar", "Cancel"))
+                    .hover(|s| s.bg(rgba(INK_HOVER)))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_reading(cx))),
+            )
+            .child(
+                button("ocultar", t("Ocultar", "Hide"))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(rgba(ACCENT))
+                    .text_color(rgba(ON_ACCENT))
+                    .map(|d| {
+                        if ready {
+                            d.hover(|s| s.bg(rgba(ACCENT_HOVER)))
+                                .on_click(cx.listener(|this, _, _, cx| this.hide_chosen(cx)))
+                        } else {
+                            d.opacity(0.4)
+                        }
+                    }),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        Some(
+            div()
+                .absolute()
+                .top_4()
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(bar),
+        )
+    }
+
+    /// Variantes del grupo desplegado, junto a su botón.
+    fn menu_panel(&self, group: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let row =
+            |id: usize, name: &'static str, label: &'static str, selected: bool, keys: String| {
+                div()
+                    .id(("variante", id))
+                    .h(px(38.))
+                    .pl_2()
+                    .pr_5()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .rounded_md()
+                    .text_sm()
+                    .map(|d| {
+                        if selected {
+                            d.bg(rgba(HOVER)).font_weight(FontWeight::SEMIBOLD)
+                        } else {
+                            d.hover(|s| s.bg(rgba(HOVER)))
+                        }
+                    })
+                    .child(icon(name, 20., TEXT))
+                    .child(div().flex_1().child(label))
+                    .when(!keys.is_empty(), |d| {
+                        d.pr_3().child(
+                            div()
+                                .pl_3()
+                                .text_xs()
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(rgba(TEXT_DIM))
+                                .child(keys),
+                        )
+                    })
+            };
         let panel = div()
             .absolute()
             .left(px(74.))
@@ -855,15 +1258,31 @@ impl Editor {
                     "quitar-recorte",
                     t("Quitar recorte", "Remove crop"),
                     false,
+                    String::new(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.remove_crop(cx))),
             );
         }
-        panel.children(GROUPS[group].iter().enumerate().map(|(i, mode)| {
-            let (name, label) = mode_info(*mode);
-            row(i, name, label, self.settings.drawing.variants[group] == i)
-                .on_click(cx.listener(move |this, _, _, cx| this.choose_variant(group, i, cx)))
-        }))
+        panel
+            .children(GROUPS[group].iter().enumerate().map(|(i, mode)| {
+                let (name, label) = mode_info(*mode);
+                let selected = self.settings.drawing.variants[group] == i;
+                let keys = self.settings.keys_label(Command::Tool(*mode));
+                row(i, name, label, selected, keys)
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose_variant(group, i, cx)))
+            }))
+            .when(group == HIDE_GROUP, |d| {
+                d.child(div().h(px(1.)).my_1().bg(rgba(LINE))).child(
+                    row(
+                        GROUPS[group].len(),
+                        "buscar-datos",
+                        t("Buscar datos privados", "Find private data"),
+                        false,
+                        self.settings.keys_label(Command::FindPrivate),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.find_private(cx))),
+                )
+            })
     }
 
     /// Puntos de ajuste, cursor de texto y zona de recorte: se ven, pero no se exportan.
@@ -871,6 +1290,26 @@ impl Editor {
         let window = |p: Point| self.canvas.to_window(p);
         let between = |a: Point, b: Point| Some(Bounds::from_corners(window(a)?, window(b)?));
         let mut overlay = Overlay::default();
+        let held = matches!(self.action, Some(Action::Scroll));
+        if let Some(reading) = &self.reading {
+            let bands = |list: &[usize]| {
+                let bands = reading.words.bands(list).into_iter();
+                bands.filter_map(|(a, b)| between(a, b)).collect()
+            };
+            let chosen = &reading.chosen;
+            let others: Vec<_> = (0..reading.words.0.len())
+                .filter(|i| !chosen.contains(i))
+                .collect();
+            overlay.words = bands(&others);
+            if reading.hiding.is_some() {
+                let covers = reading.words.covers(chosen).into_iter();
+                overlay.covers = covers.filter_map(|(a, b)| between(a, b)).collect();
+            } else {
+                overlay.chosen = bands(chosen);
+            }
+            overlay.area = reading.area.and_then(|(a, b)| between(a, b));
+        }
+        overlay.bar = self.canvas.bar().map(|(_, thumb)| (thumb, held));
         if let Some(typing) = &self.typing {
             let (p, height) = typing.caret();
             overlay.all = typing.is_all_selected();
@@ -888,6 +1327,17 @@ impl Editor {
                 overlay.box_ = between(a, b);
             }
             overlay.handles = handles.into_iter().filter_map(window).collect();
+        }
+        // Sobre un fondo liso, lo borrado no se distingue: hay que enseñar hasta dónde llega.
+        if let Some(polygon) = &self.polygon {
+            overlay.path = polygon.points.iter().copied().filter_map(window).collect();
+            overlay.path.extend(window(polygon.mouse));
+            overlay.corners = polygon.points.len();
+        } else if let Some(Action::Draw(draft)) = &self.action
+            && let Shape::Erase { .. } = draft.shape
+        {
+            let (a, b) = draft.bounds();
+            overlay.box_ = between(a, b);
         }
         if let (Some(Action::Crop { from, to }), Some(document)) = (&self.action, &self.document) {
             overlay.crop = document.crop_between(*from, *to).and_then(|f| {
@@ -950,9 +1400,14 @@ impl Editor {
                     }
                 });
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
-                        events.update(cx, |this, cx| this.mouse_released(cx));
+                    if phase != DispatchPhase::Bubble {
+                        return;
                     }
+                    events.update(cx, |this, cx| match event.button {
+                        MouseButton::Left => this.mouse_released(cx),
+                        MouseButton::Middle => this.release_middle(cx),
+                        _ => {}
+                    });
                 });
             },
         )
@@ -960,6 +1415,7 @@ impl Editor {
     }
 
     fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let paste = self.settings.keys_label(Command::Paste);
         div()
             .absolute()
             .inset_0()
@@ -998,8 +1454,12 @@ impl Editor {
                             .text_sm()
                             .text_color(rgba(TEXT_DIM))
                             .child(t("Pégala con", "Paste it with"))
-                            .child(key_cap("Ctrl"))
-                            .child(key_cap("V"))
+                            .children(
+                                paste
+                                    .split(" + ")
+                                    .map(|key| key_cap(key.to_string()))
+                                    .collect::<Vec<_>>(),
+                            )
                             .child(t("o suéltala aquí", "or drop it here")),
                     )
                     .child(
@@ -1014,9 +1474,9 @@ impl Editor {
                                         t("Capturar pantalla", "Capture screen"),
                                         true,
                                     )
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.capture_screen(cx)),
-                                    ),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| this.capture_screen(Kind::Image, cx),
+                                    )),
                                 )
                             })
                             .child(
@@ -1031,8 +1491,113 @@ impl Editor {
             )
     }
 
+    /// El video: su primer cuadro y un botón para verlo.
+    fn video_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let video = self.video.as_ref()?;
+        let ratio = video.size.0 as f32 / video.size.1 as f32;
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .p(px(36.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(video.picture.clone())
+                        .max_w_full()
+                        .max_h_full()
+                        .aspect_ratio(ratio)
+                        .object_fit(ObjectFit::ScaleDown),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("reproducir")
+                                .size(px(76.))
+                                .pl(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(rgba(ACCENT))
+                                .shadow(vec![shadow(4., 18., 0x60)])
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(|s| s.bg(rgba(ACCENT_HOVER)))
+                                .child(icon("reproducir", 34., ON_ACCENT))
+                                .tooltip(tip(t("Ver el video", "Play the video"), ""))
+                                .on_click(cx.listener(|this, _, _, cx| this.play(cx))),
+                        ),
+                ),
+        )
+    }
+
+    /// Alejar, el zoom actual y acercar.
+    fn zoom_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let zoom = self.canvas.zoom().unwrap_or(1.0) * 100.0;
+        let (can_shrink, can_grow) = self.canvas.zoom_room();
+        let keys = |command| self.settings.keys_label(command);
+        let wheel = |command| match keys(command).as_str() {
+            "" => t("Ctrl + rueda", "Ctrl + wheel").to_string(),
+            keys => tr!("{keys} o rueda", "{keys} or wheel"),
+        };
+        let both = [keys(Command::Fit), keys(Command::RealSize)];
+        let both = both.iter().filter(|k| !k.is_empty()).cloned();
+        div()
+            .flex()
+            .items_center()
+            .ml(px(-8.))
+            .child(
+                icon_button("alejar", can_shrink)
+                    .tooltip(tip(t("Alejar", "Zoom out"), wheel(Command::ZoomOut)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.zoom(|c| c.zoom_at(1.0 / ZOOM_STEP, None), cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id("zoom")
+                    .w(px(48.))
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .hover(|s| s.bg(rgba(HOVER)))
+                    .active(|s| s.bg(rgba(PRESSED)))
+                    .tooltip(tip(
+                        t("Ver entera o a tamaño real", "Fit or actual size"),
+                        both.collect::<Vec<_>>().join(" · "),
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.zoom(Canvas::toggle_fit, cx)))
+                    .child(tr!("{zoom:.0} %", "{zoom:.0}%")),
+            )
+            .child(
+                icon_button("acercar", can_grow)
+                    .tooltip(tip(t("Acercar", "Zoom in"), wheel(Command::ZoomIn)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.zoom(|c| c.zoom_at(ZOOM_STEP, None), cx);
+                    })),
+            )
+    }
+
     fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let ready = self.document.is_some();
+        let ready = self.document.is_some() || self.video.is_some();
+        let video_details = self.video.as_ref().map(|video| {
+            let (w, h) = video.size;
+            div()
+                .flex()
+                .gap_3()
+                .child(video.length())
+                .child(format!("{w} × {h} px"))
+                .child(video.weight())
+        });
         let details = self.document.as_ref().map(|document| {
             // Mientras se recorta, el tamaño que va a quedar.
             let frame = match &self.action {
@@ -1041,11 +1606,11 @@ impl Editor {
             };
             let frame = frame.unwrap_or(document.frame());
             let (w, h) = (frame.width, frame.height);
-            let zoom = self.canvas.zoom().unwrap_or(1.0) * 100.0;
             div()
                 .flex()
+                .items_center()
                 .gap_3()
-                .child(tr!("{zoom:.0} %", "{zoom:.0}%"))
+                .child(self.zoom_buttons(cx))
                 .child(format!("{w} × {h} px"))
         });
 
@@ -1071,7 +1636,7 @@ impl Editor {
                     .h(px(1.))
                     .bg(rgba(LINE)),
             )
-            .child(div().children(details))
+            .child(div().children(details).children(video_details))
             .child(
                 // La pestaña sobresale por encima del pie para que se note que se agarra.
                 div()
@@ -1130,10 +1695,42 @@ struct Overlay {
     all: bool,
     caret: Option<Bounds<Pixels>>,
     crop: Option<Bounds<Pixels>>,
+    /// El contorno del borrador hasta el ratón, y cuántos de sus puntos ya están puestos.
+    path: Vec<gpui::Point<Pixels>>,
+    corners: usize,
+    /// Las palabras leídas, las elegidas y el recuadro con el que se eligen.
+    words: Vec<Bounds<Pixels>>,
+    chosen: Vec<Bounds<Pixels>>,
+    area: Option<Bounds<Pixels>>,
+    /// Lo que se va a tapar.
+    covers: Vec<Bounds<Pixels>>,
+    /// Tirador de la barra de desplazamiento y si se está moviendo.
+    bar: Option<(Bounds<Pixels>, bool)>,
 }
 
 impl Overlay {
     fn paint(self, image: Bounds<Pixels>, window: &mut Window) {
+        for (list, color) in [(self.words, 0xFFB93852), (self.chosen, 0x2F7DF680)] {
+            for word in list {
+                // En una captura larga, muchas quedan fuera de la vista.
+                let word = word.dilate(px(1.5)).intersect(&image);
+                if word.size.width > px(0.) && word.size.height > px(0.) {
+                    window.paint_quad(fill(word, rgba(color)).corner_radii(px(2.)));
+                }
+            }
+        }
+        for cover in self.covers {
+            let cover = cover.intersect(&image);
+            if cover.size.width > px(0.) && cover.size.height > px(0.) {
+                // Deja leer lo de debajo, para poder decidir.
+                window.paint_quad(fill(cover, rgba(0x20242CA6)));
+                window.paint_quad(outline(cover, rgba(ACCENT), BorderStyle::Solid));
+            }
+        }
+        if let Some(area) = self.area {
+            window.paint_quad(fill(area, rgba(0x2F7DF61F)));
+            window.paint_quad(outline(area, rgba(0x2F7DF6FF), BorderStyle::Solid));
+        }
         if let Some(bounds) = self.box_ {
             if self.all {
                 window.paint_quad(fill(bounds, rgba(0xFFB93850)));
@@ -1145,6 +1742,23 @@ impl Overlay {
                 BorderStyle::Solid,
             ));
             window.paint_quad(outline(bounds, rgba(INK), BorderStyle::Dashed));
+        }
+        if self.path.len() > 1 {
+            for (width, color) in [(3.5, 0xFFFFFFD0), (1.5, INK)] {
+                let mut line = PathBuilder::stroke(px(width));
+                line.add_polygon(&self.path, false);
+                if let Ok(line) = line.build() {
+                    window.paint_path(line, rgba(color));
+                }
+            }
+        }
+        for (i, p) in self.path.iter().take(self.corners).enumerate() {
+            let dot = |radius: f32| Bounds::centered_at(*p, size(px(radius * 2.), px(radius * 2.)));
+            // El primero es donde se cierra: más grande cuando ya se puede.
+            let grow = if i == 0 && self.corners > 2 { 2.5 } else { 0. };
+            let color = if grow > 0. { ACCENT } else { RAISED };
+            window.paint_quad(fill(dot(5. + grow), rgba(INK)).corner_radii(px(5. + grow)));
+            window.paint_quad(fill(dot(3.5 + grow), rgba(color)).corner_radii(px(3.5 + grow)));
         }
         for p in self.handles {
             let dot = |radius: f32| Bounds::centered_at(p, size(px(radius * 2.), px(radius * 2.)));
@@ -1161,7 +1775,12 @@ impl Overlay {
             window.paint_quad(fill(bar(2.), rgba(RAISED)));
             window.paint_quad(fill(bar(1.), rgba(INK)));
         }
-        if let Some(crop) = self.crop {
+        if let Some((thumb, held)) = self.bar {
+            let color = if held { 0x1F232B99 } else { 0x1F232B55 };
+            window.paint_quad(fill(thumb, rgba(color)).corner_radii(px(3.)));
+        }
+        // En una captura larga, el recorte puede seguir más allá de lo que se ve.
+        if let Some(crop) = self.crop.map(|crop| crop.intersect(&image)) {
             let shade = |a: gpui::Point<Pixels>, b: gpui::Point<Pixels>| {
                 fill(Bounds::from_corners(a, b), rgba(0x1F232B99))
             };
@@ -1221,6 +1840,25 @@ fn window_button(
         .child(glyph)
 }
 
+/// `keys` es el atajo de copiar texto; puede no tener.
+fn reading_help(keys: &str) -> String {
+    let all = match keys {
+        "" => String::new(),
+        keys => tr!(" · {keys}: todo", " · {keys}: all"),
+    };
+    tr!(
+        "Arrastra sobre el texto para copiarlo · Doble clic: una palabra{all} · Esc: salir",
+        "Drag over the text to copy it · Double-click: one word{all} · Esc: exit"
+    )
+}
+
+fn polygon_help() -> &'static str {
+    t(
+        "Clic: otro punto · Doble clic o Intro: cerrar · Esc: cancelar",
+        "Click: next point · Double-click or Enter: close · Esc: cancel",
+    )
+}
+
 fn toast(message: SharedString) -> impl IntoElement {
     div()
         .absolute()
@@ -1249,8 +1887,13 @@ fn toast(message: SharedString) -> impl IntoElement {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let empty = self.document.is_none();
+        let is_image = self.document.is_some();
+        let empty = !is_image && self.video.is_none();
         let cursor = match self.mode() {
+            _ if self.is_panning() && self.canvas.is_partial() => CursorStyle::ClosedHand,
+            _ if self.is_hiding() => CursorStyle::PointingHand,
+            _ if self.reading.is_some() => CursorStyle::IBeam,
+            Mode::Select if self.canvas.is_partial() => CursorStyle::OpenHand,
             Mode::Select => CursorStyle::Arrow,
             Mode::Draw(Tool::Text(_)) => CursorStyle::IBeam,
             _ => CursorStyle::Crosshair,
@@ -1274,25 +1917,57 @@ impl Render for Editor {
                     .min_h_0()
                     .w_full()
                     .flex()
-                    .child(self.side_bar(cx))
+                    .child(
+                        div()
+                            .h_full()
+                            // Sobre un video no se dibuja.
+                            .when(self.video.is_some(), |d| d.opacity(0.35))
+                            .child(self.side_bar(cx)),
+                    )
                     .child(
                         div()
                             .relative()
                             .flex_1()
                             .h_full()
                             .overflow_hidden()
-                            .when(!empty, |d| d.cursor(cursor))
+                            .when(is_image, |d| d.cursor(cursor))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event, _, cx| this.press_canvas(event, cx)),
                             )
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(|this, event, _, cx| this.press_middle(event, cx)),
+                            )
+                            .on_scroll(cx.listener(|this, event, _, cx| this.wheel(event, cx)))
                             .child(self.canvas_element(cx))
                             .when(empty, |d| d.child(self.welcome(cx)))
-                            .children(self.message.clone().map(toast)),
+                            .children(self.video_panel(cx))
+                            .map(|d| {
+                                if self.is_hiding() {
+                                    return d.children(self.hiding_bar(cx));
+                                }
+                                let help = || {
+                                    // Leer puede tardar: el aviso sigue hasta que acabe.
+                                    let busy = self.is_reading_image();
+                                    let text = t("Leyendo el texto…", "Reading the text…");
+                                    if busy {
+                                        return Some(SharedString::from(text));
+                                    }
+                                    if self.polygon.is_some() {
+                                        return Some(SharedString::from(polygon_help()));
+                                    }
+                                    let keys = self.settings.keys_label(Command::ReadText);
+                                    self.reading.as_ref().map(|_| reading_help(&keys).into())
+                                };
+                                d.children(self.message.clone().or_else(help).map(toast))
+                            }),
                     )
                     .children(menu),
             )
             .child(self.footer(cx))
-            .when(self.settings_open, |d| d.child(self.settings_panel(cx)))
+            .when(self.settings_open, |d| {
+                d.child(self.settings_panel(window, cx))
+            })
     }
 }

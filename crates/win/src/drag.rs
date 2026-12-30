@@ -1,6 +1,7 @@
 //! Arrastre OLE de un archivo hacia otras aplicaciones.
 
 use crate::lang::t;
+use std::cell::Cell;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -22,18 +23,51 @@ use windows::Win32::UI::Shell::{
     BHID_DataObject, CLSID_DragDropHelper, IDragSourceHelper, IShellItem,
     SHCreateItemFromParsingName, SHDRAGIMAGE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONUP};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, WM_LBUTTONUP};
 use windows::core::{BOOL, HRESULT, HSTRING, implement};
 
+/// Soltar a menos de estos píxeles de donde empezó es un clic con temblor, no una entrega:
+/// con el editor apartado, el archivo caería en la app de detrás.
+const NEAR: i32 = 40;
+
 #[implement(IDropSource)]
-struct DropSource;
+struct DropSource {
+    start: POINT,
+    /// Ya se alejó del inicio. Desde entonces puede volver y soltar ahí.
+    left: Cell<bool>,
+}
+
+impl DropSource {
+    fn new(start: POINT) -> Self {
+        Self {
+            start,
+            left: Cell::new(false),
+        }
+    }
+
+    fn moved_to(&self, at: POINT) {
+        let far = (at.x - self.start.x).abs() > NEAR || (at.y - self.start.y).abs() > NEAR;
+        self.left.set(self.left.get() || far);
+    }
+}
+
+fn cursor() -> POINT {
+    let mut at = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut at) };
+    at
+}
 
 impl IDropSource_Impl for DropSource_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+        self.moved_to(cursor());
         if escape.as_bool() || keys.contains(MK_RBUTTON) {
             DRAGDROP_S_CANCEL
         } else if !keys.contains(MK_LBUTTON) {
-            DRAGDROP_S_DROP
+            if self.left.get() {
+                DRAGDROP_S_DROP
+            } else {
+                DRAGDROP_S_CANCEL
+            }
         } else {
             S_OK
         }
@@ -58,7 +92,7 @@ pub fn drag_file(hwnd: isize, path: &Path, thumbnail: &RgbaImage) -> Result<bool
     // Sin miniatura el arrastre sigue sirviendo.
     let _ = attach_thumbnail(&data, thumbnail);
 
-    let source: IDropSource = DropSource.into();
+    let source: IDropSource = DropSource::new(cursor()).into();
     let mut effect = DROPEFFECT_NONE;
     // Solo se permite copiar, así que ningún destino puede mover el archivo.
     let result = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
@@ -140,6 +174,16 @@ mod tests {
     use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
     use windows::Win32::System::Ole::{CF_HDROP, OleInitialize, ReleaseStgMedium};
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    #[test]
+    fn a_shaky_click_delivers_nothing() {
+        let source = DropSource::new(POINT { x: 500, y: 500 });
+        source.moved_to(POINT { x: 512, y: 490 });
+        assert!(!source.left.get());
+        source.moved_to(POINT { x: 500, y: 300 });
+        source.moved_to(POINT { x: 500, y: 500 });
+        assert!(source.left.get());
+    }
 
     #[test]
     fn offers_the_file_as_cf_hdrop_with_thumbnail() {

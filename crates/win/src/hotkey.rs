@@ -22,6 +22,17 @@ pub struct Hotkey {
     pub key: u16,
 }
 
+impl Hotkey {
+    /// Mayús + Impr Pant, para grabar.
+    pub const VIDEO: Self = Self {
+        ctrl: false,
+        alt: false,
+        shift: true,
+        win: false,
+        key: VK_SNAPSHOT.0,
+    };
+}
+
 impl Default for Hotkey {
     /// Ctrl + Impr Pant.
     fn default() -> Self {

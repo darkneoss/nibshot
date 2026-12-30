@@ -76,7 +76,17 @@ impl Document {
     /// Grosor que se ve bien en esta imagen sin configurar nada.
     pub fn default_width(&self) -> f32 {
         let frame = self.frame();
-        ((frame.width as f32).hypot(frame.height as f32) / 100.0).clamp(7.0, 70.0)
+        let (w, h) = (frame.width as f32, frame.height as f32);
+        // Una captura muy larga no necesita flechas más gordas que una normal.
+        let (w, h) = (w.min(h * 2.5), h.min(w * 2.5));
+        (w.hypot(h) / 100.0).clamp(7.0, 70.0)
+    }
+
+    /// Si se ven igual: la misma imagen con lo mismo encima.
+    pub fn shows_the_same(&self, other: &Document) -> bool {
+        Arc::ptr_eq(&self.image, &other.image)
+            && self.frame() == other.frame()
+            && self.annotations() == other.annotations()
     }
 
     fn edit(&mut self) -> &mut State {
@@ -87,6 +97,13 @@ impl Document {
 
     pub fn add(&mut self, annotation: Annotation) {
         self.edit().annotations.push(annotation);
+    }
+
+    /// Varias a la vez, que se deshacen de un solo paso.
+    pub fn add_all(&mut self, annotations: Vec<Annotation>) {
+        if !annotations.is_empty() {
+            self.edit().annotations.extend(annotations);
+        }
     }
 
     pub fn replace(&mut self, index: usize, annotation: Annotation) {

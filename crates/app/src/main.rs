@@ -4,10 +4,13 @@ mod assets;
 mod background;
 mod buffer;
 mod canvas;
+mod copies;
 mod editor;
+mod keys;
 mod settings;
 mod theme;
 mod typing;
+mod video;
 mod view;
 
 use std::path::PathBuf;

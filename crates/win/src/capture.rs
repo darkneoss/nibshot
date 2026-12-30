@@ -19,13 +19,53 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{BOOL, HSTRING, w};
 
-const ACCENT: COLORREF = COLORREF(0x0038B9FF);
-const INK: COLORREF = COLORREF(0x00372E2A);
-const WHITE: COLORREF = COLORREF(0x00FFFFFF);
-const HINT: [&str; 2] = [
-    "Arrastra una zona o haz clic en una ventana   ·   Intro: toda la pantalla   ·   Rueda: lupa   ·   E: ejes   ·   Esc: cancelar",
-    "Drag an area or click a window   ·   Enter: whole screen   ·   Wheel: magnifier   ·   E: crosshair   ·   Esc: cancel",
-];
+use crate::lang::t;
+
+pub(crate) const ACCENT: COLORREF = COLORREF(0x0038B9FF);
+pub(crate) const INK: COLORREF = COLORREF(0x00372E2A);
+pub(crate) const WHITE: COLORREF = COLORREF(0x00FFFFFF);
+/// Letra secundaria sobre `INK`.
+const SOFT: COLORREF = COLORREF(0x00D2CDC8);
+
+/// La ayuda de cada captura: qué hacer y sus teclas. Lo demás (lupa y ejes) está en Preferencias.
+fn hint(kind: Kind) -> (&'static str, Vec<[&'static str; 2]>) {
+    let cancel = ["Esc", t("salir", "exit")];
+    let whole = [t("Intro", "Enter"), t("toda la pantalla", "whole screen")];
+    let normal = t("captura normal", "normal capture");
+    match kind {
+        Kind::Image => (
+            t("Elige una zona o una ventana", "Pick an area or a window"),
+            vec![
+                whole,
+                ["D", t("con desplazamiento", "scrolling")],
+                ["V", "video"],
+                cancel,
+            ],
+        ),
+        Kind::Scroll => (
+            t(
+                "Elige la parte que se desplaza",
+                "Pick the part that scrolls",
+            ),
+            vec![["D", normal], cancel],
+        ),
+        Kind::Video => (
+            t("Elige qué grabar", "Pick what to record"),
+            vec![whole, ["V", normal], cancel],
+        ),
+    }
+}
+
+/// Avances de los trazos que dura la ayuda a la vista: unos seis segundos.
+const HINT_TICKS: u32 = 6000 / DASH_TIME;
+
+/// Más grande que cualquier conjunto de pantallas, para repintarlo todo.
+const EVERYTHING: RECT = RECT {
+    left: i32::MIN / 4,
+    top: i32::MIN / 4,
+    right: i32::MAX / 4,
+    bottom: i32::MAX / 4,
+};
 
 /// Menos que esto fue un clic, no un arrastre.
 const MIN_SIDE: i32 = 4;
@@ -45,6 +85,19 @@ const DASH_TIME: u32 = 40;
 
 /// Tecla que enciende y apaga los ejes.
 const AXES_KEY: usize = b'E' as usize;
+
+/// Teclas que pasan a la captura con desplazamiento o al video, y vuelven a la normal.
+const SCROLL_KEY: usize = b'D' as usize;
+const VIDEO_KEY: usize = b'V' as usize;
+
+/// Qué se hace con la zona elegida.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    Image,
+    Scroll,
+    Video,
+}
 
 /// Ayudas al apuntar. Se cambian durante la captura y se recuerdan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +130,7 @@ impl Aids {
 }
 
 /// Una imagen en memoria sobre la que Windows puede dibujar.
-struct Bitmap {
+pub(crate) struct Bitmap {
     dc: HDC,
     handle: HBITMAP,
     previous: HGDIOBJ,
@@ -87,7 +140,21 @@ struct Bitmap {
 }
 
 impl Bitmap {
-    fn new(width: i32, height: i32) -> Result<Self> {
+    pub(crate) fn dc(&self) -> HDC {
+        self.dc
+    }
+
+    pub(crate) fn size(&self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+
+    /// Los píxeles en BGRA. El último byte de cada uno no significa nada.
+    pub(crate) fn bytes(&mut self) -> &[u8] {
+        let pixels = self.pixels();
+        unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast(), size_of_val(pixels)) }
+    }
+
+    pub(crate) fn new(width: i32, height: i32) -> Result<Self> {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -116,11 +183,20 @@ impl Bitmap {
         }
     }
 
-    fn pixels(&mut self) -> &mut [u32] {
+    pub(crate) fn pixels(&mut self) -> &mut [u32] {
         unsafe {
             let _ = GdiFlush();
             std::slice::from_raw_parts_mut(self.pixels, (self.width * self.height) as usize)
         }
+    }
+
+    pub(crate) fn image(&mut self) -> RgbaImage {
+        self.crop(RECT {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        })
     }
 
     fn crop(&mut self, area: RECT) -> RgbaImage {
@@ -145,11 +221,11 @@ impl Drop for Bitmap {
     }
 }
 
-fn width(r: &RECT) -> i32 {
+pub(crate) fn width(r: &RECT) -> i32 {
     r.right - r.left
 }
 
-fn height(r: &RECT) -> i32 {
+pub(crate) fn height(r: &RECT) -> i32 {
     r.bottom - r.top
 }
 
@@ -163,7 +239,7 @@ fn between(a: POINT, b: POINT) -> RECT {
     }
 }
 
-fn intersection(a: RECT, b: RECT) -> RECT {
+pub(crate) fn intersection(a: RECT, b: RECT) -> RECT {
     let left = a.left.max(b.left);
     let top = a.top.max(b.top);
     RECT {
@@ -199,7 +275,7 @@ fn contains(r: &RECT, p: POINT) -> bool {
     (r.left..r.right).contains(&p.x) && (r.top..r.bottom).contains(&p.y)
 }
 
-fn grown(r: RECT, by: i32) -> RECT {
+pub(crate) fn grown(r: RECT, by: i32) -> RECT {
     RECT {
         left: r.left - by,
         top: r.top - by,
@@ -225,10 +301,15 @@ struct Overlay {
     /// Donde se compone cada cuadro, para que no parpadee.
     back: Bitmap,
     aids: Aids,
+    kind: Kind,
     /// Giro de la rueda que aún no llega a un paso; los paneles táctiles van poco a poco.
     wheel: i32,
     /// Cuánto han avanzado los trazos.
     phase: i32,
+    /// Lo que le queda a la ayuda; cambiar de captura la vuelve a enseñar.
+    hint_ticks: u32,
+    /// Ya se borró de la pantalla.
+    hint_gone: bool,
     start: Option<POINT>,
     end: POINT,
     /// `Some(None)` es cancelado.
@@ -254,8 +335,11 @@ impl Overlay {
             windows,
             back: Bitmap::new(w, h)?,
             aids,
+            kind: Kind::Image,
             wheel: 0,
             phase: 0,
+            hint_ticks: HINT_TICKS,
+            hint_gone: false,
             start: None,
             end: POINT::default(),
             result: None,
@@ -361,7 +445,7 @@ impl Overlay {
         };
         let (color, lines) = self.pixel_info();
         let px = |v: f32| (v * scale).round() as i32;
-        self.fill(card, INK);
+        self.panel(card, px(10.0), INK, 0.92);
         let inside = grown(card, -px(8.0));
         let sample = RECT {
             right: inside.left + height(&inside),
@@ -473,8 +557,19 @@ impl Overlay {
         }
     }
 
+    fn screen(&self) -> RECT {
+        RECT {
+            left: 0,
+            top: 0,
+            right: self.back.width,
+            bottom: self.back.height,
+        }
+    }
+
     /// Los cuatro lados de la zona, de un píxel. Van justo en su borde: dos coinciden con los ejes.
-    fn sides(r: RECT) -> [RECT; 4] {
+    /// Una ventana puede salirse de la pantalla: entonces, por donde se corta.
+    fn sides(&self, area: RECT) -> [RECT; 4] {
+        let r = intersection(area, self.screen());
         [
             RECT {
                 bottom: r.top + 1,
@@ -501,8 +596,8 @@ impl Overlay {
         if self.aids.axes {
             list.extend(self.axes());
         }
-        if let Some(area) = self.selection() {
-            list.extend(Self::sides(area));
+        if let Some(area) = self.target() {
+            list.extend(self.sides(area));
         }
         list
     }
@@ -514,17 +609,9 @@ impl Overlay {
                 x: at.x + self.origin.x,
                 y: at.y + self.origin.y,
             };
-            let monitor = MonitorFromPoint(screen, MONITOR_DEFAULTTONEAREST);
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let _ = GetMonitorInfoW(monitor, &mut info);
-            let (mut dpi, mut same) = (96, 96);
-            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
-            let mut area = info.rcMonitor;
+            let (mut area, scale) = monitor_at(screen);
             let _ = OffsetRect(&mut area, -self.origin.x, -self.origin.y);
-            (area, dpi as f32 / 96.0)
+            (area, scale)
         }
     }
 
@@ -548,18 +635,12 @@ impl Overlay {
             }
         }
         if let Some(area) = area {
-            let line = px(2.0);
-            if self.selection().is_some() {
-                // Los trazos dan la vuelta a la zona en el sentido del reloj.
-                let [top, right, bottom, left] = Self::sides(area);
-                self.dashes(top, 0, true);
-                self.dashes(right, width(&top), true);
-                self.dashes(bottom, 0, false);
-                self.dashes(left, 0, false);
-            } else {
-                // Por dentro: el borde de una ventana maximizada quedaría fuera de la pantalla.
-                self.frame(grown(area, -line), line);
-            }
+            // Los trazos dan la vuelta a la zona o a la ventana en el sentido del reloj.
+            let [top, right, bottom, left] = self.sides(area);
+            self.dashes(top, 0, true);
+            self.dashes(right, width(&top), true);
+            self.dashes(bottom, 0, false);
+            self.dashes(left, 0, false);
         }
         self.paint_lens();
         self.paint_card(scale);
@@ -579,33 +660,98 @@ impl Overlay {
             }
             self.label(&text, area.left, top, scale, monitor);
         }
-        if self.start.is_none() {
-            let hint = crate::lang::t(HINT[0], HINT[1]);
-            let size = self.text_size(hint, scale);
-            let left = (monitor.left + monitor.right - size.cx) / 2;
-            self.label(hint, left, monitor.top + px(48.0), scale, monitor);
+        if self.start.is_none() && self.hint_ticks > 0 {
+            self.paint_hint(intersection(monitor, self.screen()), scale);
         }
         unsafe { SelectClipRgn(self.back.dc, None) };
         copy(target, self.back.dc, dirty);
     }
 
-    /// Marco por fuera, para no tapar lo que se captura.
-    fn frame(&self, r: RECT, t: i32) {
-        let strip = |left, top, right, bottom| {
-            self.fill(
-                RECT {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                },
-                ACCENT,
-            )
+    /// Una cápsula con lo que se puede hacer y sus teclas, arriba y al centro.
+    fn paint_hint(&mut self, monitor: RECT, scale: f32) {
+        let px = |v: f32| (v * scale).round() as i32;
+        let (title, keys) = hint(self.kind);
+        let small = scale * INFO_SCALE;
+        let title_size = self.measure(title, scale);
+        let sizes: Vec<_> = keys
+            .iter()
+            .map(|key| key.map(|text| self.measure(text, small)))
+            .collect();
+        let (gap, inside, margin) = (px(18.0), px(7.0), px(20.0));
+        // Una tecla de una letra queda cuadrada.
+        let cap_height = px(24.0);
+        let cap_width = |size: SIZE| (size.cx + 2 * inside).max(cap_height);
+        let total: i32 = sizes
+            .iter()
+            .map(|[key, name]| gap + cap_width(*key) + inside + name.cx)
+            .sum();
+        let width = title_size.cx + total + 2 * margin;
+        let height = px(44.0);
+        let left = (monitor.left + monitor.right - width) / 2;
+        let top = monitor.top + px(28.0);
+        let all = RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
         };
-        strip(r.left - t, r.top - t, r.right + t, r.top);
-        strip(r.left - t, r.bottom, r.right + t, r.bottom + t);
-        strip(r.left - t, r.top, r.left, r.bottom);
-        strip(r.right, r.top, r.right + t, r.bottom);
+        self.panel(all, height / 2, INK, 0.92);
+        let middle = |size: SIZE| top + (height - size.cy) / 2;
+        let mut x = left + margin;
+        self.text(title, x, middle(title_size), scale, WHITE);
+        x += title_size.cx;
+        for ([key, name], [key_size, name_size]) in keys.into_iter().zip(sizes) {
+            x += gap;
+            let cap = RECT {
+                left: x,
+                top: top + (height - cap_height) / 2,
+                right: x + cap_width(key_size),
+                bottom: top + (height + cap_height) / 2,
+            };
+            self.panel(cap, px(6.0), WHITE, 0.18);
+            let centered = x + (cap_width(key_size) - key_size.cx) / 2;
+            self.text(key, centered, middle(key_size), small, WHITE);
+            x = cap.right + inside;
+            self.text(name, x, middle(name_size), small, SOFT);
+            x += name_size.cx;
+        }
+    }
+
+    /// Fondo de esquinas redondas. Píxel a píxel, porque Windows no las suaviza.
+    fn panel(&mut self, r: RECT, radius: i32, color: COLORREF, opacity: f32) {
+        let (w, h) = (self.back.width, self.back.height);
+        let (radius, color) = (radius as f32, color.swapped());
+        let target = self.back.pixels();
+        for y in r.top.max(0)..r.bottom.min(h) {
+            for x in r.left.max(0)..r.right.min(w) {
+                // Lo que se mete en la esquina, contando desde el centro de su círculo.
+                let into = |at: i32, from: i32, to: i32| {
+                    let edge = (at - from).min(to - 1 - at) as f32 + 0.5;
+                    (radius - edge).max(0.0)
+                };
+                let away = into(x, r.left, r.right).hypot(into(y, r.top, r.bottom));
+                let coverage = (radius - away + 0.5).clamp(0.0, 1.0);
+                let pixel = &mut target[(y * w + x) as usize];
+                *pixel = mix(*pixel, color, coverage * opacity);
+            }
+        }
+    }
+
+    fn measure(&self, text: &str, scale: f32) -> SIZE {
+        let mut size = SIZE::default();
+        let text = HSTRING::from(text);
+        self.with_font(scale, || unsafe {
+            let _ = GetTextExtentPoint32W(self.back.dc, &text, &mut size);
+        });
+        size
+    }
+
+    fn text(&self, text: &str, x: i32, y: i32, scale: f32, color: COLORREF) {
+        self.with_font(scale, || unsafe {
+            SetBkMode(self.back.dc, TRANSPARENT);
+            SetTextColor(self.back.dc, color);
+            let _ = TextOutW(self.back.dc, x, y, &HSTRING::from(text));
+        });
     }
 
     fn fill(&self, r: RECT, color: COLORREF) {
@@ -618,22 +764,7 @@ impl Overlay {
 
     fn with_font<T>(&self, scale: f32, run: impl FnOnce() -> T) -> T {
         unsafe {
-            let font = CreateFontW(
-                -(15.0 * scale).round() as i32,
-                0,
-                0,
-                0,
-                FW_SEMIBOLD.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                w!("Segoe UI"),
-            );
+            let font = font(scale);
             let previous = SelectObject(self.back.dc, font.into());
             let result = run();
             SelectObject(self.back.dc, previous);
@@ -644,17 +775,13 @@ impl Overlay {
 
     /// Tamaño de una etiqueta, con su margen.
     fn text_size(&self, text: &str, scale: f32) -> SIZE {
-        let mut size = SIZE::default();
-        let text = HSTRING::from(text);
-        self.with_font(scale, || unsafe {
-            let _ = GetTextExtentPoint32W(self.back.dc, &text, &mut size);
-        });
+        let mut size = self.measure(text, scale);
         size.cx += (24.0 * scale) as i32;
         size.cy += (12.0 * scale) as i32;
         size
     }
 
-    fn label(&self, text: &str, left: i32, top: i32, scale: f32, monitor: RECT) {
+    fn label(&mut self, text: &str, left: i32, top: i32, scale: f32, monitor: RECT) {
         let size = self.text_size(text, scale);
         let left = left.min(monitor.right - size.cx).max(monitor.left);
         let r = RECT {
@@ -663,13 +790,9 @@ impl Overlay {
             right: left + size.cx,
             bottom: top + size.cy,
         };
-        self.fill(r, INK);
-        self.with_font(scale, || unsafe {
-            SetBkMode(self.back.dc, TRANSPARENT);
-            SetTextColor(self.back.dc, WHITE);
-            let (x, y) = (left + (12.0 * scale) as i32, top + (6.0 * scale) as i32);
-            let _ = TextOutW(self.back.dc, x, y, &HSTRING::from(text));
-        });
+        self.panel(r, (8.0 * scale) as i32, INK, 0.92);
+        let (x, y) = (left + (12.0 * scale) as i32, top + (6.0 * scale) as i32);
+        self.text(text, x, y, scale, WHITE);
     }
 
     /// Lo que ocupa ahora lo dibujado encima, con sitio para marco y etiqueta.
@@ -692,7 +815,7 @@ impl Overlay {
         let after = self.footprint();
         if self.monitor(at).0 != monitor {
             // La ayuda cambia de pantalla.
-            return vec![grown(RECT::default(), i32::MAX / 4)];
+            return vec![EVERYTHING];
         }
         // La zona solo se repinta si cambió: la lupa se mueve siempre.
         let skip = usize::from(self.target() == target);
@@ -775,6 +898,10 @@ unsafe extern "system" fn window_proc(
             WM_TIMER => {
                 let parts = with(|o| {
                     o.phase = (o.phase + 1) % (2 * DASH);
+                    o.hint_ticks = o.hint_ticks.saturating_sub(1);
+                    if o.hint_ticks == 0 && !std::mem::replace(&mut o.hint_gone, true) {
+                        return vec![EVERYTHING];
+                    }
                     o.moving_parts()
                 });
                 for part in parts.unwrap_or_default() {
@@ -791,6 +918,18 @@ unsafe extern "system" fn window_proc(
             }
             WM_KEYDOWN if wparam.0 == AXES_KEY => {
                 with(|o| o.aids.axes = !o.aids.axes);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            WM_KEYDOWN if [SCROLL_KEY, VIDEO_KEY].contains(&wparam.0) => {
+                let kind = if wparam.0 == SCROLL_KEY {
+                    Kind::Scroll
+                } else {
+                    Kind::Video
+                };
+                with(|o| {
+                    o.kind = if o.kind == kind { Kind::Image } else { kind };
+                    (o.hint_ticks, o.hint_gone) = (HINT_TICKS, false);
+                });
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => finish(None),
@@ -812,6 +951,59 @@ unsafe extern "system" fn window_proc(
     LRESULT(0)
 }
 
+/// El monitor de un punto de la pantalla y su escala.
+pub(crate) fn monitor_at(screen: POINT) -> (RECT, f32) {
+    unsafe {
+        let monitor = MonitorFromPoint(screen, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        let (mut dpi, mut same) = (96, 96);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
+        (info.rcMonitor, dpi as f32 / 96.0)
+    }
+}
+
+/// La letra de los avisos. Hay que borrarla después de usarla.
+pub(crate) fn font(scale: f32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -(15.0 * scale).round() as i32,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe UI"),
+        )
+    }
+}
+
+/// Copia una zona de la pantalla tal como está ahora.
+pub(crate) fn copy_area(area: RECT) -> Result<Bitmap> {
+    let (w, h) = (width(&area), height(&area));
+    ensure!(w > 0 && h > 0, "no hay ninguna pantalla");
+    let bitmap = Bitmap::new(w, h)?;
+    unsafe {
+        let screen = GetDC(None);
+        let mode = SRCCOPY | CAPTUREBLT;
+        let (x, y) = (area.left, area.top);
+        let copied = BitBlt(bitmap.dc, 0, 0, w, h, Some(screen), x, y, mode);
+        ReleaseDC(None, screen);
+        copied.context("Windows no deja ver la pantalla ahora mismo")?;
+    }
+    Ok(bitmap)
+}
+
 /// Copia todos los monitores. Devuelve también la esquina del conjunto.
 fn copy_screen() -> Result<(Bitmap, POINT)> {
     unsafe {
@@ -823,24 +1015,13 @@ fn copy_screen() -> Result<(Bitmap, POINT)> {
             GetSystemMetrics(SM_CXVIRTUALSCREEN),
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
         );
-        ensure!(w > 0 && h > 0, "no hay ninguna pantalla");
-        let bitmap = Bitmap::new(w, h)?;
-        let screen = GetDC(None);
-        let mode = SRCCOPY | CAPTUREBLT;
-        let copied = BitBlt(
-            bitmap.dc,
-            0,
-            0,
-            w,
-            h,
-            Some(screen),
-            origin.x,
-            origin.y,
-            mode,
-        );
-        ReleaseDC(None, screen);
-        copied.context("Windows no deja ver la pantalla ahora mismo")?;
-        Ok((bitmap, origin))
+        let all = RECT {
+            left: origin.x,
+            top: origin.y,
+            right: origin.x + w,
+            bottom: origin.y + h,
+        };
+        Ok((copy_area(all)?, origin))
     }
 }
 
@@ -907,12 +1088,20 @@ unsafe fn frame_bounds(window: HWND) -> Option<RECT> {
     Some(area)
 }
 
+pub(crate) enum Selection {
+    Image(RgbaImage),
+    /// Zona que hay que capturar con desplazamiento, en píxeles de la pantalla.
+    Scroll(RECT),
+    /// Zona que hay que grabar, en píxeles de la pantalla.
+    Video(RECT),
+}
+
 /// Congela la pantalla y espera a que se elija una zona. `None` si se cancela.
 /// Bloquea el hilo, que debe trabajar en píxeles reales (`PER_MONITOR_AWARE_V2`).
 /// Deja en `aids` las ayudas que se cambiaron por el camino.
-pub(crate) fn select_region(aids: &mut Aids) -> Result<Option<RgbaImage>> {
+pub(crate) fn select_region(aids: &mut Aids, kind: Kind) -> Result<Option<Selection>> {
     let (screen, origin) = copy_screen()?;
-    choose(screen, origin, visible_windows(origin), aids)
+    choose(screen, origin, visible_windows(origin), aids, kind)
 }
 
 fn choose(
@@ -920,7 +1109,8 @@ fn choose(
     origin: POINT,
     windows: Vec<RECT>,
     aids: &mut Aids,
-) -> Result<Option<RgbaImage>> {
+    kind: Kind,
+) -> Result<Option<Selection>> {
     let class = w!("Nibshot-captura");
     unsafe {
         let instance = GetModuleHandleW(None)?.into();
@@ -937,6 +1127,7 @@ fn choose(
 
         let (w, h) = (screen.width, screen.height);
         let mut overlay = Overlay::new(screen, origin, windows, *aids)?;
+        overlay.kind = kind;
         // La ayuda sale en el monitor donde está el ratón.
         let _ = GetCursorPos(&mut overlay.end);
         overlay.end.x -= origin.x;
@@ -992,8 +1183,19 @@ fn choose(
                 right: w,
                 bottom: h,
             };
-            let area = intersection(o.result??, whole);
-            (width(&area) > 0 && height(&area) > 0).then(|| o.bright.crop(area))
+            let mut area = intersection(o.result??, whole);
+            if width(&area) == 0 || height(&area) == 0 {
+                return None;
+            }
+            if o.kind == Kind::Image {
+                return Some(Selection::Image(o.bright.crop(area)));
+            }
+            let _ = OffsetRect(&mut area, origin.x, origin.y);
+            Some(if o.kind == Kind::Scroll {
+                Selection::Scroll(area)
+            } else {
+                Selection::Video(area)
+            })
         }))
     }
 }
@@ -1095,22 +1297,46 @@ mod tests {
             }
             post(WM_KEYDOWN, AXES_KEY, 0, 0);
             post(release, 0, 201, 101);
+            wait();
+            post(WM_KEYDOWN, SCROLL_KEY, 0, 0);
+            see(find(), "NIBSHOT_VER_DESPLAZAR");
+            post(press, 1, 600, 300);
+            post(moved, 1, 201, 101);
+            post(release, 0, 201, 101);
         });
         let windows = vec![
             between(POINT { x: 500, y: 350 }, POINT { x: 799, y: 449 }),
             between(POINT { x: 450, y: 60 }, POINT { x: 849, y: 479 }),
         ];
         let mut aids = Aids::default();
-        let clicked = choose(pattern(), POINT::default(), windows, &mut aids);
-        let clicked = clicked.unwrap().unwrap();
+        let clicked = choose(pattern(), POINT::default(), windows, &mut aids, Kind::Image);
+        let Selection::Image(clicked) = clicked.unwrap().unwrap() else {
+            panic!();
+        };
         // Dos pasos de rueda hacia arriba y la tecla de los ejes dos veces.
         assert_eq!((aids.lens, aids.axes), (4, true));
         assert_eq!(clicked.dimensions(), (300, 100));
         assert_eq!(clicked.get_pixel(0, 0).0, [0xC0, 125, 175, 255]);
-        let image = choose(pattern(), POINT::default(), Vec::new(), &mut aids);
-        let image = image.unwrap().unwrap();
+        let image = choose(
+            pattern(),
+            POINT::default(),
+            Vec::new(),
+            &mut aids,
+            Kind::Image,
+        );
+        let Selection::Image(image) = image.unwrap().unwrap() else {
+            panic!();
+        };
         // La rueda hacia abajo la quita del todo y no pasa de ahí.
         assert_eq!((aids.lens, aids.axes), (0, false));
+        // Con la tecla D se devuelve la zona, en píxeles de la pantalla.
+        let origin = POINT { x: -40, y: 10 };
+        let area = choose(pattern(), origin, Vec::new(), &mut aids, Kind::Image);
+        let Selection::Scroll(area) = area.unwrap().unwrap() else {
+            panic!();
+        };
+        assert_eq!((area.left, area.top), (201 - 40, 101 + 10));
+        assert_eq!((width(&area), height(&area)), (400, 200));
         user.join().unwrap();
         assert_eq!(image.dimensions(), (400, 200));
         assert_eq!(image.get_pixel(0, 0).0, [0xC0, 201 / 4, 101 / 2, 255]);

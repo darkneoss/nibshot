@@ -1,5 +1,8 @@
 //! Copia en PNG (conserva transparencia) y en CF_DIB (lo entienden todos los programas).
 
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+
 use crate::lang::t;
 use anyhow::{Context, Result};
 use image::RgbaImage;
@@ -8,7 +11,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_DIB;
+use windows::Win32::System::Ole::{CF_DIB, CF_HDROP};
 use windows::core::w;
 
 struct OpenedClipboard;
@@ -29,6 +32,28 @@ pub fn copy_image(hwnd: isize, png: &[u8], image: &RgbaImage) -> Result<()> {
         set(CF_DIB.0 as u32, &dib)?;
     }
     Ok(())
+}
+
+/// Copia un archivo, como hace el Explorador.
+pub fn copy_file(hwnd: isize, path: &Path) -> Result<()> {
+    let list = file_list(path);
+    let _clipboard = open(HWND(hwnd as _))?;
+    unsafe {
+        EmptyClipboard()?;
+        set(CF_HDROP.0 as u32, &list)
+    }
+}
+
+/// `DROPFILES` y las rutas en UTF-16, acabadas en dos ceros.
+fn file_list(path: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    // Dónde empiezan las rutas, punto (x, y), zona del punto y si son UTF-16.
+    for field in [20u32, 0, 0, 0, 1] {
+        out.extend_from_slice(&field.to_le_bytes());
+    }
+    let path = path.as_os_str().encode_wide().chain([0, 0]);
+    out.extend(path.flat_map(u16::to_le_bytes));
+    out
 }
 
 /// Otro programa puede tener el portapapeles abierto un instante: reintentar.
@@ -105,6 +130,26 @@ fn dib(image: &RgbaImage) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_understands_the_file_list() {
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        let path = Path::new("C:\\Carpeta ñ\\Video 1.mp4");
+        let mut buffer = [0u16; 100];
+        let (count, length) = unsafe {
+            let memory = global(&file_list(path)).unwrap();
+            let drop = HDROP(memory.0);
+            let count = DragQueryFileW(drop, u32::MAX, None);
+            let length = DragQueryFileW(drop, 0, Some(&mut buffer));
+            let _ = GlobalFree(Some(memory));
+            (count, length as usize)
+        };
+        assert_eq!(count, 1);
+        assert_eq!(
+            String::from_utf16_lossy(&buffer[..length]),
+            path.to_str().unwrap()
+        );
+    }
 
     #[test]
     fn dib_is_bottom_up_bgr_over_white() {

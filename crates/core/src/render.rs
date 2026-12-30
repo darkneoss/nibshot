@@ -1,14 +1,18 @@
 //! Dibujo de anotaciones. La pantalla y la exportación usan `sprite`,
 //! así que lo que se ve es lo que se exporta.
 
+use std::f32::consts::PI;
+
 use image::{Rgba, RgbaImage, imageops};
 use tiny_skia::{
     FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform,
 };
 
 use crate::annotation::{arrow_line, cloud_outline};
+use crate::erase::Fill;
 use crate::{
-    Annotation, ArrowStyle, Border, Color, Frame, HideStyle, Point, Shape, TextStyle, text,
+    Annotation, ArrowStyle, Border, Color, Frame, HideStyle, Point, Shape, StampKind, TextStyle,
+    text,
 };
 
 /// Un trozo de dibujo (alfa sin premultiplicar) y dónde va, en píxeles de salida.
@@ -74,6 +78,9 @@ pub fn sprite(
     } = annotation.shape
     {
         return hide(annotation, (from, to), style, seed, source, view);
+    }
+    if let Shape::Erase { points } = &annotation.shape {
+        return erase(points, source, view);
     }
 
     let width = annotation.width * view.scale;
@@ -265,22 +272,63 @@ fn layers(annotation: &Annotation, number: usize, view: &View) -> Option<Vec<Lay
         }
         Shape::Counter { at } => {
             let center = view.map(*at);
-            let radius = annotation.counter_radius() * view.scale;
+            let radius = annotation.radius() * view.scale;
             let digits = number.to_string();
             let size = radius * [1.35, 1.35, 1.1, 0.85][digits.len().min(3)];
-            let digits = text::layout(&digits, size).path?;
-            let b = digits.bounds();
-            let centered = Transform::from_translate(
-                center.x - (b.left() + b.right()) / 2.0,
-                center.y - (b.top() + b.bottom()) / 2.0,
-            );
             vec![
                 solid(
                     PathBuilder::from_circle(center.x, center.y, radius)?,
                     color,
                     0.0,
                 ),
-                solid(digits.transform(centered)?, color.contrast(), 0.0),
+                solid(centered_text(&digits, size, center)?, color.contrast(), 0.0),
+            ]
+        }
+        Shape::Stamp { at, kind } => {
+            let center = view.map(*at);
+            let radius = annotation.radius() * view.scale;
+            let place = |points: &[(f32, f32)]| {
+                let at =
+                    |(x, y): &(f32, f32)| Point::new(center.x + x * radius, center.y + y * radius);
+                points.iter().map(at).collect::<Vec<_>>()
+            };
+            let symbol = match kind {
+                // Estas dos figuras son el sello entero, sin círculo.
+                StampKind::Star => {
+                    let tips = (0..10).map(|i| {
+                        let (sin, cos) = (i as f32 * PI / 5.0).sin_cos();
+                        let r = if i % 2 == 0 { 0.98 } else { 0.5 };
+                        (sin * r, 0.06 - cos * r)
+                    });
+                    let star = polygon(&place(&tips.collect::<Vec<_>>()))?;
+                    return Some(vec![solid(star, color, radius * 0.1)]);
+                }
+                StampKind::Heart => {
+                    return Some(vec![solid(heart(center, radius)?, color, radius * 0.06)]);
+                }
+                StampKind::Check => {
+                    lines(&[&place(&[(-0.44, 0.04), (-0.12, 0.36), (0.46, -0.32)])])?
+                }
+                StampKind::Cross => lines(&[
+                    &place(&[(-0.35, -0.35), (0.35, 0.35)]),
+                    &place(&[(0.35, -0.35), (-0.35, 0.35)]),
+                ])?,
+                StampKind::Question => centered_text("?", radius * 1.5, center)?,
+                StampKind::Warning => centered_text("!", radius * 1.5, center)?,
+            };
+            let drawn = matches!(kind, StampKind::Check | StampKind::Cross);
+            vec![
+                solid(
+                    PathBuilder::from_circle(center.x, center.y, radius)?,
+                    color,
+                    0.0,
+                ),
+                Layer {
+                    path: symbol,
+                    color: color.contrast(),
+                    fill: !drawn,
+                    half: if drawn { radius * 0.13 } else { 0.0 },
+                },
             ]
         }
         Shape::Text {
@@ -307,7 +355,7 @@ fn layers(annotation: &Annotation, number: usize, view: &View) -> Option<Vec<Lay
                 vec![solid(letters, color, 0.0)]
             }
         }
-        Shape::Hide { .. } => return None,
+        Shape::Hide { .. } | Shape::Erase { .. } => return None,
     })
 }
 
@@ -377,6 +425,79 @@ fn hide(
         image,
         x: cx,
         y: cy,
+    })
+}
+
+/// Rellena un contorno con los colores de alrededor. Es opaco hasta el borde: no debe
+/// asomar ni medio píxel de lo borrado.
+fn erase(points: &[Point], source: &RgbaImage, view: &View) -> Option<Sprite> {
+    /// En cuántas partes se calcula el color; entre ellas cambia poco a poco.
+    const PARTS: usize = 40;
+    let mapped: Vec<Point> = points.iter().map(|p| view.map(*p)).collect();
+    let path = polygon(&mapped)?;
+    let grow = (view.scale * 0.5).max(0.5);
+    let end = view.map(Point::new(source.width() as f32, source.height() as f32));
+    let b = path.bounds();
+    let x0 = (b.left() - grow - 1.0).floor().max(0.0) as i32;
+    let y0 = (b.top() - grow - 1.0).floor().max(0.0) as i32;
+    let x1 = (b.right() + grow + 1.0)
+        .min(view.output.0 as f32)
+        .min(end.x)
+        .ceil() as i32;
+    let y1 = (b.bottom() + grow + 1.0)
+        .min(view.output.1 as f32)
+        .min(end.y)
+        .ceil() as i32;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    let mut pixmap = Pixmap::new(w, h)?;
+    let origin = Transform::from_translate(-x0 as f32, -y0 as f32);
+    draw(&mut pixmap, &path, Color::INK, true, grow, origin);
+
+    // La cuadrícula va con la zona entera, no con lo visible: así el color no cambia
+    // al mover la vista ni al exportar.
+    let fill = Fill::new(points, source);
+    let (left, top) = (b.left(), b.top());
+    let step = |size: f32| (size / PARTS as f32).max(0.001);
+    let (sx, sy) = (step(b.width()), step(b.height()));
+    let colors: Vec<[f32; 3]> = (0..=PARTS)
+        .flat_map(|row| (0..=PARTS).map(move |column| (column as f32, row as f32)))
+        .map(|(column, row)| {
+            fill.at(Point::new(
+                (left + column * sx) / view.scale + view.frame.x as f32,
+                (top + row * sy) / view.scale + view.frame.y as f32,
+            ))
+        })
+        .collect();
+    let color = |x: f32, y: f32| {
+        let place = |v: f32, step: f32| {
+            let v = (v / step).clamp(0.0, PARTS as f32);
+            let cell = (v as usize).min(PARTS - 1);
+            (cell, v - cell as f32)
+        };
+        let ((column, fx), (row, fy)) = (place(x - left, sx), place(y - top, sy));
+        let node = |c: usize, r: usize| colors[(row + r) * (PARTS + 1) + column + c];
+        let (a, b, c, d) = (node(0, 0), node(1, 0), node(0, 1), node(1, 1));
+        [0, 1, 2].map(|i| {
+            let up = a[i] + (b[i] - a[i]) * fx;
+            let down = c[i] + (d[i] - c[i]) * fx;
+            (up + (down - up) * fy).round() as u8
+        })
+    };
+    let image = RgbaImage::from_fn(w, h, |x, y| {
+        let covered = pixmap.pixel(x, y).is_some_and(|p| p.alpha() > 0);
+        if !covered {
+            return Rgba([0; 4]);
+        }
+        let [r, g, b] = color((x0 as u32 + x) as f32 + 0.5, (y0 as u32 + y) as f32 + 0.5);
+        Rgba([r, g, b, 255])
+    });
+    Some(Sprite {
+        image,
+        x: x0,
+        y: y0,
     })
 }
 
@@ -485,6 +606,42 @@ fn fat_arrow(line: &Line, width: f32, double: bool) -> Option<Path> {
         outline.push(line.at(head, -w * 1.9));
     }
     polygon(&outline)
+}
+
+/// Un texto con su dibujo, no su línea, centrado en un punto.
+fn centered_text(text: &str, size: f32, center: Point) -> Option<Path> {
+    let path = text::layout(text, size).path?;
+    let b = path.bounds();
+    path.transform(Transform::from_translate(
+        center.x - (b.left() + b.right()) / 2.0,
+        center.y - (b.top() + b.bottom()) / 2.0,
+    ))
+}
+
+/// Trazos rectos sueltos, cada uno por sus puntos.
+fn lines(strokes: &[&[Point]]) -> Option<Path> {
+    let mut p = PathBuilder::new();
+    for stroke in strokes {
+        let (first, rest) = stroke.split_first()?;
+        p.move_to(first.x, first.y);
+        for point in rest {
+            p.line_to(point.x, point.y);
+        }
+    }
+    p.finish()
+}
+
+fn heart(center: Point, radius: f32) -> Option<Path> {
+    let x = |v: f32| center.x + v * radius;
+    let y = |v: f32| center.y + v * radius;
+    let mut p = PathBuilder::new();
+    p.move_to(x(0.0), y(-0.45));
+    p.cubic_to(x(0.2), y(-1.0), x(0.94), y(-0.98), x(0.94), y(-0.28));
+    p.cubic_to(x(0.94), y(0.3), x(0.3), y(0.58), x(0.0), y(0.9));
+    p.cubic_to(x(-0.3), y(0.58), x(-0.94), y(0.3), x(-0.94), y(-0.28));
+    p.cubic_to(x(-0.94), y(-0.98), x(-0.2), y(-1.0), x(0.0), y(-0.45));
+    p.close();
+    p.finish()
 }
 
 /// Une los puntos y cierra la figura.
@@ -795,6 +952,29 @@ mod tests {
     }
 
     #[test]
+    fn stamps_fill_their_box_with_a_white_border() {
+        for kind in StampKind::ALL {
+            let a = annotation(Tool::Stamp(kind), &[(60.0, 60.0)]);
+            let s = render(&a).unwrap();
+            assert!(s.image.pixels().any(|p| p.0 == [255; 4]), "{kind:?}");
+            // El color llega cerca de los cuatro lados de su caja, sin salirse.
+            let colored = |x: i32, y: i32| at(&s, x, y) == BLUE;
+            let (mut low, mut high) = ((999, 999), (0, 0));
+            for y in s.y..s.y + s.image.height() as i32 {
+                for x in s.x..s.x + s.image.width() as i32 {
+                    if colored(x, y) {
+                        low = (low.0.min(x), low.1.min(y));
+                        high = (high.0.max(x), high.1.max(y));
+                    }
+                }
+            }
+            for edge in [60 - low.0, 60 - low.1, high.0 - 59, high.1 - 59] {
+                assert!((16..=22).contains(&edge), "{kind:?}: {low:?} {high:?}");
+            }
+        }
+    }
+
+    #[test]
     fn text_border_can_change_color_and_width() {
         let count = |border: Border, color: [u8; 4]| {
             let mut a = annotation(Tool::Text(TextStyle::Outline), &[(20.0, 20.0)]);
@@ -837,6 +1017,40 @@ mod tests {
             let row: Vec<i32> = (1..11).map(|x| s.image.get_pixel(x, 5)[0] as i32).collect();
             assert!(row.windows(2).all(|p| (p[0] - p[1]).abs() < 12), "{row:?}");
         }
+    }
+
+    #[test]
+    fn the_eraser_covers_whole_pixels_and_only_its_shape() {
+        let paper = Rgba([240, 230, 220, 255]);
+        let source = RgbaImage::from_fn(200, 120, |x, y| {
+            let hidden = (30..100).contains(&x) && (30..80).contains(&y);
+            if hidden { Rgba([0, 0, 0, 255]) } else { paper }
+        });
+        let a = annotation(Tool::Erase, &[(29.6, 29.6), (100.4, 80.4)]);
+        for scale in [1.0, 0.37, 2.5] {
+            let output = ((200.0 * scale) as u32, (120.0 * scale) as u32);
+            let view = View {
+                scale,
+                output,
+                ..view(200, 120)
+            };
+            let s = sprite(&a, 0, &source, &view).unwrap();
+            for x in (30.0 * scale) as i32..(100.0 * scale) as i32 {
+                for y in (30.0 * scale) as i32..(80.0 * scale) as i32 {
+                    assert_eq!(at(&s, x, y), paper.0, "{x},{y} a {scale}");
+                }
+            }
+        }
+        // Un triángulo deja intacta la otra mitad del recuadro que lo contiene.
+        let mut a = a;
+        a.shape = Shape::Erase {
+            points: [(20.0, 20.0), (120.0, 20.0), (20.0, 100.0)]
+                .map(|(x, y)| Point::new(x, y))
+                .to_vec(),
+        };
+        let s = sprite(&a, 0, &source, &view(200, 120)).unwrap();
+        assert_eq!(at(&s, 30, 30)[3], 255);
+        assert_eq!(at(&s, 110, 90)[3], 0);
     }
 
     #[test]

@@ -1,10 +1,11 @@
 use std::f32::consts::FRAC_PI_2;
 use std::hash::{BuildHasher, RandomState};
 
+use crate::erase::contains;
 use crate::text;
 
 /// Un punto en píxeles de la imagen original.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Point {
     pub x: f32,
     pub y: f32,
@@ -118,6 +119,38 @@ pub enum HideStyle {
     Solid,
 }
 
+/// Dibujos listos que se ponen con un clic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StampKind {
+    Check,
+    Cross,
+    Question,
+    Warning,
+    Star,
+    Heart,
+}
+
+impl StampKind {
+    pub const ALL: [StampKind; 6] = [
+        StampKind::Check,
+        StampKind::Cross,
+        StampKind::Question,
+        StampKind::Warning,
+        StampKind::Star,
+        StampKind::Heart,
+    ];
+
+    /// El color que se espera de cada uno mientras no se elija otro.
+    pub const fn color(self) -> Color {
+        match self {
+            StampKind::Check => Color::GREEN,
+            StampKind::Cross | StampKind::Heart => Color::CORAL,
+            StampKind::Question => Color::BLUE,
+            StampKind::Warning | StampKind::Star => Color::AMBER,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Arrow(ArrowStyle),
@@ -130,7 +163,9 @@ pub enum Tool {
     Pencil,
     Marker,
     Counter,
+    Stamp(StampKind),
     Hide(HideStyle),
+    Erase,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,6 +208,11 @@ pub enum Shape {
     Counter {
         at: Point,
     },
+    /// `at` es el centro.
+    Stamp {
+        at: Point,
+        kind: StampKind,
+    },
     /// `at` es la esquina superior izquierda del texto.
     Text {
         at: Point,
@@ -186,6 +226,11 @@ pub enum Shape {
         to: Point,
         style: HideStyle,
         seed: u64,
+    },
+    /// Borra lo que hay dentro del contorno, que se cierra solo, y pone los colores
+    /// que lo rodean.
+    Erase {
+        points: Vec<Point>,
     },
 }
 
@@ -221,12 +266,16 @@ impl Annotation {
             Tool::Pencil => Shape::Pencil { points: vec![at] },
             Tool::Marker => Shape::Marker { from, to },
             Tool::Counter => Shape::Counter { at },
+            Tool::Stamp(kind) => Shape::Stamp { at, kind },
             Tool::Hide(style) => Shape::Hide {
                 from,
                 to,
                 style,
                 // Azar del sistema, sin añadir otra librería.
                 seed: RandomState::new().hash_one(0),
+            },
+            Tool::Erase => Shape::Erase {
+                points: vec![at; 4],
             },
         };
         Self {
@@ -253,7 +302,14 @@ impl Annotation {
                     points.push(at);
                 }
             }
-            Shape::Counter { at: center } => *center = at,
+            Shape::Counter { at: center } | Shape::Stamp { at: center, .. } => *center = at,
+            // Arrastrando es un recuadro. Los polígonos se crean ya con sus puntos.
+            Shape::Erase { points } => {
+                if let Some(from) = points.first().copied() {
+                    let corner = |x, y| Point::new(x, y);
+                    *points = vec![from, corner(at.x, from.y), at, corner(from.x, at.y)];
+                }
+            }
             Shape::Text { .. } => {}
         }
     }
@@ -269,7 +325,11 @@ impl Annotation {
             | Shape::Marker { from, to }
             | Shape::Hide { from, to, .. } => from.distance(*to) >= self.width * 0.5,
             Shape::Pencil { points } => points.len() > 1,
-            Shape::Counter { .. } => true,
+            Shape::Erase { points } => {
+                let (a, b) = around(points);
+                points.len() > 2 && b.x - a.x >= 1.0 && b.y - a.y >= 1.0
+            }
+            Shape::Counter { .. } | Shape::Stamp { .. } => true,
             Shape::Text { text, .. } => !text.trim().is_empty(),
         }
     }
@@ -278,8 +338,16 @@ impl Annotation {
         self.width * 3.0
     }
 
-    pub fn counter_radius(&self) -> f32 {
-        self.width * 1.6
+    /// Radio de los contadores y los sellos.
+    pub fn radius(&self) -> f32 {
+        self.width * self.radius_factor()
+    }
+
+    fn radius_factor(&self) -> f32 {
+        match self.shape {
+            Shape::Stamp { .. } => 2.0,
+            _ => 1.6,
+        }
     }
 
     /// Esquinas superior izquierda e inferior derecha, sin contar borde ni sombra.
@@ -292,9 +360,9 @@ impl Annotation {
             | Shape::Cloud { from, to }
             | Shape::Marker { from, to }
             | Shape::Hide { from, to, .. } => around(&[*from, *to]),
-            Shape::Pencil { points } => around(points),
-            Shape::Counter { at } => {
-                let r = self.counter_radius();
+            Shape::Pencil { points } | Shape::Erase { points } => around(points),
+            Shape::Counter { at } | Shape::Stamp { at, .. } => {
+                let r = self.radius();
                 (
                     Point::new(at.x - r, at.y - r),
                     Point::new(at.x + r, at.y + r),
@@ -323,10 +391,10 @@ impl Annotation {
                 shift(from);
                 shift(to);
             }
-            Shape::Pencil { points } => {
+            Shape::Pencil { points } | Shape::Erase { points } => {
                 points.iter_mut().for_each(shift);
             }
-            Shape::Counter { at } | Shape::Text { at, .. } => shift(at),
+            Shape::Counter { at } | Shape::Stamp { at, .. } | Shape::Text { at, .. } => shift(at),
         }
     }
 
@@ -335,7 +403,7 @@ impl Annotation {
         let (a, b) = self.bounds();
         match &self.shape {
             Shape::Arrow { from, to, .. } | Shape::Line { from, to } => vec![*from, *to],
-            Shape::Counter { at } => vec![Point::new(b.x, at.y)],
+            Shape::Counter { at } | Shape::Stamp { at, .. } => vec![Point::new(b.x, at.y)],
             Shape::Text { .. } => vec![b],
             _ => vec![a, Point::new(b.x, a.y), b, Point::new(a.x, b.y)],
         }
@@ -358,7 +426,7 @@ impl Annotation {
                 *from = opposite;
                 *to = at;
             }
-            Shape::Pencil { points } => {
+            Shape::Pencil { points } | Shape::Erase { points } => {
                 let grabbed = handles[index];
                 let factor = |new: f32, old: f32, fixed: f32| {
                     let size = old - fixed;
@@ -376,8 +444,8 @@ impl Annotation {
                     p.y = opposite.y + (p.y - opposite.y) * fy;
                 }
             }
-            Shape::Counter { at: center } => {
-                new.width = (center.distance(at) / 1.6).max(MIN_WIDTH);
+            Shape::Counter { at: center } | Shape::Stamp { at: center, .. } => {
+                new.width = (center.distance(at) / self.radius_factor()).max(MIN_WIDTH);
             }
             Shape::Text { at: origin, .. } => {
                 let (w, h) = (handles[0].x - origin.x, handles[0].y - origin.y);
@@ -400,6 +468,7 @@ impl Annotation {
             Shape::Arrow { from, to, style } => near(&arrow_line(*from, *to, *style), p, reach),
             Shape::Line { from, to } => near(&[*from, *to], p, reach),
             Shape::Pencil { points } => near(points, p, reach),
+            Shape::Erase { points } => contains(points, p) || near(points, p, tolerance),
             Shape::Rect { filled: false, .. } => within(reach) && (inside || !within(-reach)),
             Shape::Ellipse { .. } => {
                 let (rx, ry) = ((b.x - a.x) / 2.0, (b.y - a.y) / 2.0);
@@ -412,7 +481,9 @@ impl Annotation {
             Shape::Cloud { from, to } => {
                 near(&cloud_outline(*from, *to, self.width), p, reach) || (inside && within(0.0))
             }
-            Shape::Counter { at } => at.distance(p) <= self.counter_radius() + tolerance,
+            Shape::Counter { at } | Shape::Stamp { at, .. } => {
+                at.distance(p) <= self.radius() + tolerance
+            }
             _ => within(tolerance),
         }
     }
@@ -622,8 +693,27 @@ mod tests {
         let corner = a.handles()[0];
         let double = p(5.0 + (corner.x - 5.0) * 2.0, 5.0 + (corner.y - 5.0) * 2.0);
         assert!((a.with_handle_at(0, double).width - 20.0).abs() < 0.1);
-        let c = Annotation::start(Tool::Counter, p(50.0, 50.0), Color::CORAL, 10.0);
-        assert!((c.with_handle_at(0, p(82.0, 50.0)).width - 20.0).abs() < 0.1);
+        for tool in [Tool::Counter, Tool::Stamp(StampKind::Star)] {
+            let c = Annotation::start(tool, p(50.0, 50.0), Color::CORAL, 10.0);
+            let double = p(50.0 + c.radius() * 2.0, 50.0);
+            assert!((c.with_handle_at(0, double).width - 20.0).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn the_eraser_is_a_box_or_any_polygon() {
+        let a = drawn(Tool::Erase, p(50.0, 10.0), p(10.0, 40.0));
+        assert_eq!(a.bounds(), (p(10.0, 10.0), p(50.0, 40.0)));
+        assert!(a.is_meaningful() && a.hit(p(30.0, 20.0), 1.0, false));
+        assert!(!drawn(Tool::Erase, p(5.0, 5.0), p(5.0, 90.0)).is_meaningful());
+
+        let mut b = a.clone();
+        b.shape = Shape::Erase {
+            points: vec![p(0.0, 0.0), p(100.0, 0.0), p(0.0, 100.0)],
+        };
+        assert!(b.hit(p(20.0, 20.0), 1.0, false) && !b.hit(p(90.0, 90.0), 1.0, false));
+        let b = b.with_handle_at(2, p(200.0, 50.0));
+        assert_eq!(b.bounds(), (p(0.0, 0.0), p(200.0, 50.0)));
     }
 
     #[test]

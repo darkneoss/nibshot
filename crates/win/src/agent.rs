@@ -33,14 +33,19 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, w};
 
-pub use crate::capture::Aids;
+use crate::capture::Selection;
+pub use crate::capture::{Aids, Kind};
 use crate::hotkey::Hotkey;
+use crate::record;
+pub use crate::record::Recording;
+use crate::scroll::{self, End};
 use crate::{capture, window};
 
 pub enum Event {
     /// Mostrar el editor, quizá con un archivo.
     Open(Option<PathBuf>),
     Captured(RgbaImage),
+    Recorded(Recording),
     Preferences,
     /// Se cambiaron la lupa o los ejes durante la captura.
     Aids(Aids),
@@ -55,7 +60,8 @@ const NOTIFY: u32 = WM_APP + 4;
 const STOP: u32 = WM_APP + 5;
 const SHOW_ICON: u32 = WM_APP + 6;
 
-const HOTKEY_ID: i32 = 1;
+/// Lo que puede tener su propio atajo.
+const KINDS: [Kind; 3] = [Kind::Image, Kind::Scroll, Kind::Video];
 
 /// Sin icono no hay avisos: se pone este rato, en milisegundos, y se vuelve a quitar.
 const NOTICE_TIMER: usize = 1;
@@ -87,7 +93,8 @@ fn aids() -> Aids {
 struct State {
     name: &'static str,
     send: Box<dyn Fn(Event)>,
-    hotkey: Cell<Option<Hotkey>>,
+    /// El de cada `Kind`.
+    hotkeys: [Cell<Option<Hotkey>>; KINDS.len()],
     capturing: Cell<bool>,
     /// Si el usuario quiere el icono a la vista.
     icon: Cell<bool>,
@@ -111,9 +118,9 @@ impl Agent {
     }
 
     /// `false` si otra app ya usa ese atajo; en tal caso se queda el anterior.
-    pub fn set_hotkey(self, hotkey: Option<Hotkey>) -> bool {
+    pub fn set_hotkey(self, kind: Kind, hotkey: Option<Hotkey>) -> bool {
         let pointer = hotkey.as_ref().map_or(std::ptr::null(), |h| h as *const _);
-        self.send(SET_HOTKEY, 0, pointer as isize) != 0
+        self.send(SET_HOTKEY, kind as usize, pointer as isize) != 0
     }
 
     /// Pone o quita el icono. Empieza quitado, para que no parpadee si no se quiere.
@@ -132,10 +139,10 @@ impl Agent {
     }
 
     /// No espera: el resultado llega como `Event`.
-    pub fn capture(self) {
+    pub fn capture(self, kind: Kind) {
         let window = Some(HWND(self.0 as _));
         unsafe {
-            let _ = PostMessageW(window, CAPTURE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(window, CAPTURE, WPARAM(kind as usize), LPARAM(0));
         }
     }
 }
@@ -237,7 +244,7 @@ fn create(name: &'static str, class: &HSTRING, send: Box<dyn Fn(Event)>) -> Resu
             let _ = state.set(State {
                 name,
                 send,
-                hotkey: Cell::new(None),
+                hotkeys: Default::default(),
                 capturing: Cell::new(false),
                 icon: Cell::new(false),
                 taskbar_created,
@@ -310,7 +317,12 @@ fn remove_icon(window: HWND) {
     }
 }
 
-fn register(window: HWND, hotkey: Hotkey) -> bool {
+/// El número con el que Windows avisa de un atajo.
+fn hotkey_id(kind: Kind) -> i32 {
+    kind as i32 + 1
+}
+
+fn register(window: HWND, kind: Kind, hotkey: Hotkey) -> bool {
     let mut modifiers: HOT_KEY_MODIFIERS = MOD_NOREPEAT;
     for (on, modifier) in [
         (hotkey.ctrl, MOD_CONTROL),
@@ -322,26 +334,27 @@ fn register(window: HWND, hotkey: Hotkey) -> bool {
             modifiers |= modifier;
         }
     }
-    unsafe { RegisterHotKey(Some(window), HOTKEY_ID, modifiers, hotkey.key.into()).is_ok() }
+    unsafe { RegisterHotKey(Some(window), hotkey_id(kind), modifiers, hotkey.key.into()).is_ok() }
 }
 
-fn change_hotkey(window: HWND, state: &State, new: Option<Hotkey>) -> bool {
-    let old = state.hotkey.get();
+fn change_hotkey(window: HWND, state: &State, kind: Kind, new: Option<Hotkey>) -> bool {
+    let current = &state.hotkeys[kind as usize];
+    let old = current.get();
     if old.is_some() {
         unsafe {
-            let _ = UnregisterHotKey(Some(window), HOTKEY_ID);
+            let _ = UnregisterHotKey(Some(window), hotkey_id(kind));
         }
     }
-    let accepted = new.is_none_or(|new| register(window, new));
+    let accepted = new.is_none_or(|new| register(window, kind, new));
     if accepted {
-        state.hotkey.set(new);
-    } else if old.is_some_and(|old| !register(window, old)) {
-        state.hotkey.set(None);
+        current.set(new);
+    } else if old.is_some_and(|old| !register(window, kind, old)) {
+        current.set(None);
     }
     accepted
 }
 
-fn capture(state: &State) {
+fn capture(state: &State, kind: Kind) {
     if state.capturing.replace(true) {
         return;
     }
@@ -355,11 +368,49 @@ fn capture(state: &State) {
     }
     let old = aids();
     let mut new = old;
-    let result = capture::select_region(&mut new);
+    let result = capture::select_region(&mut new, kind);
     if new != old {
         set_aids(new);
         (state.send)(Event::Aids(new));
     }
+    // Lo último que hay que decir, si la captura no salió del todo.
+    let mut notice = None;
+    let result = result.and_then(|selection| {
+        Ok(match selection {
+            None => None,
+            Some(Selection::Image(image)) => Some(Event::Captured(image)),
+            Some(Selection::Video(area)) => {
+                // Cualquiera de los atajos la termina: se enseña el de grabar, si tiene.
+                let mut hotkeys = [Kind::Video, Kind::Image, Kind::Scroll]
+                    .into_iter()
+                    .filter_map(|kind| state.hotkeys[kind as usize].get());
+                let shortcut = hotkeys.next().map(|h| h.label());
+                let recording = record::record(area, shortcut)?;
+                if recording.hit_limit {
+                    notice = Some(t(
+                        "La grabación llegó al máximo de 10 minutos",
+                        "The recording reached the 10-minute limit",
+                    ));
+                }
+                Some(Event::Recorded(recording))
+            }
+            Some(Selection::Scroll(area)) => {
+                let (image, end) = scroll::capture(area)?;
+                notice = match end {
+                    End::Done => None,
+                    End::Unmoved => Some(t(
+                        "Esa zona no se desplaza con la rueda",
+                        "That area doesn't scroll with the wheel",
+                    )),
+                    End::Lost => Some(t(
+                        "Se capturó hasta donde se pudo unir",
+                        "Captured as far as it could be joined",
+                    )),
+                };
+                Some(Event::Captured(image))
+            }
+        })
+    });
     if !matches!(result, Ok(Some(_))) {
         window::cloak(editor, false);
         unsafe {
@@ -368,7 +419,12 @@ fn capture(state: &State) {
     }
     match result {
         // El editor se descubre al mostrarse, ya con la imagen nueva.
-        Ok(Some(image)) => (state.send)(Event::Captured(image)),
+        Ok(Some(event)) => {
+            (state.send)(event);
+            if let Some(notice) = notice {
+                (state.send)(Event::Failed(notice.into()));
+            }
+        }
         Ok(None) => {}
         Err(e) => (state.send)(Event::Failed(tr!(
             "No se pudo capturar: {e:#}",
@@ -382,17 +438,22 @@ fn show_menu(window: HWND, state: &State) -> Result<()> {
     if state.capturing.get() {
         return Ok(());
     }
-    let capture_label = match state.hotkey.get() {
-        Some(hotkey) => tr!(
-            "Capturar pantalla\t{}",
-            "Capture screen\t{}",
-            hotkey.label()
-        ),
-        None => t("Capturar pantalla", "Capture screen").into(),
+    let label = |kind: Kind, name: &str| {
+        HSTRING::from(match state.hotkeys[kind as usize].get() {
+            Some(hotkey) => format!("{name}\t{}", hotkey.label()),
+            None => name.into(),
+        })
     };
     let chosen = unsafe {
         let menu = CreatePopupMenu()?;
-        AppendMenuW(menu, MF_STRING, 1, &HSTRING::from(capture_label))?;
+        let image = label(Kind::Image, t("Capturar pantalla", "Capture screen"));
+        AppendMenuW(menu, MF_STRING, 1, &image)?;
+        let scroll = t("Capturar con desplazamiento", "Scrolling capture");
+        AppendMenuW(menu, MF_STRING, 5, &label(Kind::Scroll, scroll))?;
+        if crate::video::available() {
+            let video = label(Kind::Video, t("Grabar video", "Record video"));
+            AppendMenuW(menu, MF_STRING, 6, &video)?;
+        }
         AppendMenuW(
             menu,
             MF_STRING,
@@ -418,9 +479,14 @@ fn show_menu(window: HWND, state: &State) -> Result<()> {
         chosen.0
     };
     match chosen {
-        1 => {
+        1 | 5 | 6 => {
             std::thread::sleep(MENU_FADE);
-            capture(state);
+            let kind = match chosen {
+                5 => Kind::Scroll,
+                6 => Kind::Video,
+                _ => Kind::Image,
+            };
+            capture(state, kind);
         }
         2 => (state.send)(Event::Open(None)),
         3 => (state.send)(Event::Preferences),
@@ -439,17 +505,31 @@ fn handle(
 ) -> Option<LRESULT> {
     match message {
         TRAY => match lparam.0 as u32 & 0xFFFF {
+            // Grabando, un clic en el icono es la forma más rápida de terminar.
+            WM_LBUTTONUP | WM_RBUTTONUP if record::stop() => {}
             WM_LBUTTONUP => (state.send)(Event::Open(None)),
             WM_RBUTTONUP => {
                 let _ = show_menu(window, state);
             }
             _ => {}
         },
-        WM_HOTKEY | CAPTURE => capture(state),
+        // El mismo atajo termina la grabación.
+        WM_HOTKEY if record::stop() => {}
+        WM_HOTKEY => {
+            let kind = KINDS
+                .into_iter()
+                .find(|kind| hotkey_id(*kind) as usize == wparam.0);
+            capture(state, kind?);
+        }
+        CAPTURE => {
+            let kind = KINDS.into_iter().find(|kind| *kind as usize == wparam.0);
+            capture(state, kind.unwrap_or_default());
+        }
         SET_HOTKEY => {
             // Lo envía `Agent::set_hotkey`, que espera la respuesta: el puntero sigue vivo.
             let hotkey = unsafe { (lparam.0 as *const Hotkey).as_ref() }.copied();
-            return Some(LRESULT(change_hotkey(window, state, hotkey) as isize));
+            let kind = *KINDS.get(wparam.0)?;
+            return Some(LRESULT(change_hotkey(window, state, kind, hotkey) as isize));
         }
         NOTIFY => {
             let Some((title, text)) = (unsafe { (lparam.0 as *const (HSTRING, HSTRING)).as_ref() })
@@ -501,7 +581,9 @@ fn handle(
         }
         STOP => unsafe {
             remove_icon(window);
-            change_hotkey(window, state, None);
+            for kind in KINDS {
+                change_hotkey(window, state, kind, None);
+            }
             PostQuitMessage(0);
         },
         _ if message == state.taskbar_created => {

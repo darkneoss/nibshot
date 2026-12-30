@@ -11,7 +11,11 @@ pub mod hotkey;
 pub mod lang;
 pub mod ocr;
 pub mod package;
+pub mod record;
+mod scroll;
+mod sign;
 pub mod temp;
+pub mod video;
 pub mod window;
 
 use std::path::PathBuf;
@@ -19,6 +23,13 @@ use std::path::PathBuf;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+/// Nombre por defecto de un video.
+pub fn default_video_name() -> String {
+    let name = default_file_name();
+    let time = name.split_once(' ').map_or("", |(_, time)| time);
+    format!("Video {time}")
+}
 
 /// Nombre por defecto, sin caracteres prohibidos en archivos: `Captura 2026-01-31 16.05.09`.
 pub fn default_file_name() -> String {
@@ -33,6 +44,12 @@ pub fn default_file_name() -> String {
         t.wMinute,
         t.wSecond
     )
+}
+
+/// El año y el mes, para repartir en carpetas: `2026-01`.
+pub fn month() -> String {
+    let t = unsafe { GetLocalTime() };
+    format!("{:04}-{:02}", t.wYear, t.wMonth)
 }
 
 /// Quita de un nombre lo que Windows no admite. `None` si no queda nada útil.

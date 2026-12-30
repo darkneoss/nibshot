@@ -144,5 +144,8 @@ mod tests {
             doc.add(with(Tool::Hide(style), (59.5, 59.5), (100.5, 100.5)));
             assert!(flatten(&doc).pixels().all(|p| *p != secret));
         }
+        let mut doc = Document::new(image);
+        doc.add(with(Tool::Erase, (59.5, 59.5), (100.5, 100.5)));
+        assert!(flatten(&doc).pixels().all(|p| *p == GRAY));
     }
 }

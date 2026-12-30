@@ -6,16 +6,21 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, Context, Entity, GraphicalEnvironment, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, WindowingRequest, px, size,
+    App, AppContext, AsyncApp, Bounds, Context, Entity, GraphicalEnvironment, Keystroke,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions,
+    WindowingRequest, px, size,
 };
-use nibshot_win::agent::Event;
+use nibshot_win::agent::{Event, Kind};
 use nibshot_win::hotkey::{Hotkey, Recorded, Recorder};
 use nibshot_win::{agent, autostart, window};
 
 use crate::APP_NAME;
 use crate::editor::{Editor, hwnd};
+use crate::keys::{Command, Shortcut};
 use crate::settings::Settings;
+use crate::view::command_name;
+
+const KINDS: [Kind; 3] = [Kind::Image, Kind::Scroll, Kind::Video];
 
 /// Atiende lo que llega de la bandeja, del atajo o de otra copia del programa.
 /// La ventana solo existe mientras se ve: en la bandeja no se gasta ni ventana ni gráfica.
@@ -34,7 +39,8 @@ pub async fn listen(
             match event {
                 Event::Open(None) => {}
                 Event::Open(Some(path)) => editor.open_path(path, cx),
-                Event::Captured(image) => editor.set_image(image, cx),
+                Event::Captured(image) => editor.set_capture(image, cx),
+                Event::Recorded(recording) => editor.set_video(recording, cx),
                 Event::Preferences => editor.open_settings(cx),
                 Event::Failed(message) => editor.say(message, cx),
                 Event::Aids(aids) => {
@@ -136,11 +142,11 @@ pub fn release_graphics_when_closed(cx: &mut App) {
 }
 
 impl Editor {
-    pub(crate) fn capture_screen(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn capture_screen(&mut self, kind: Kind, cx: &mut Context<Self>) {
         self.commit_text();
         cx.notify();
         if let Some(agent) = self.agent {
-            agent.capture();
+            agent.capture(kind);
         }
     }
 
@@ -152,12 +158,13 @@ impl Editor {
 
     pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = false;
-        self.recording = false;
+        self.keys_open = false;
+        self.recording = None;
         cx.notify();
     }
 
     pub(crate) fn reset_settings(&mut self, cx: &mut Context<Self>) {
-        self.recording = false;
+        self.recording = None;
         let told = self.settings.told_background;
         self.set(
             |s| {
@@ -170,7 +177,7 @@ impl Editor {
         );
         agent::set_aids(self.settings.aids);
         self.apply_tray_icon(cx);
-        self.apply_hotkey(cx);
+        self.apply_hotkeys(cx);
     }
 
     pub(crate) fn toggle_axes(&mut self, cx: &mut Context<Self>) {
@@ -202,15 +209,19 @@ impl Editor {
             .detach();
     }
 
-    /// Activa el atajo de las preferencias.
-    pub(crate) fn apply_hotkey(&mut self, cx: &mut Context<Self>) {
+    /// Activa los atajos globales de las preferencias.
+    pub(crate) fn apply_hotkeys(&mut self, cx: &mut Context<Self>) {
         let Some(agent) = self.agent else { return };
-        let hotkey = self.settings.hotkey;
+        let hotkeys = KINDS.map(|kind| self.hotkey_to_use(kind));
         cx.spawn(async move |this, cx| {
-            let accepted = cx
+            let works = cx
                 .background_spawn(async move {
-                    let accepted = agent.set_hotkey(Some(hotkey));
-                    if !accepted {
+                    // Primero se sueltan todos: pueden haberse intercambiado.
+                    for kind in KINDS {
+                        agent.set_hotkey(kind, None);
+                    }
+                    let works = KINDS.map(|kind| agent.set_hotkey(kind, hotkeys[kind as usize]));
+                    if let (false, Some(hotkey)) = (works[0], hotkeys[0]) {
                         // La ventana puede estar escondida: avisar desde la bandeja.
                         let text = tr!(
                             "{}. Cámbialo en Preferencias.",
@@ -222,48 +233,135 @@ impl Editor {
                             &text,
                         );
                     }
-                    accepted
+                    works
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.hotkey_works = accepted;
+                this.hotkeys_work = works;
                 cx.notify();
             });
         })
         .detach();
     }
 
-    /// Espera a que se pulse el atajo nuevo.
-    pub(crate) fn record_hotkey(&mut self, cx: &mut Context<Self>) {
-        let Some(agent) = self.agent else { return };
-        if std::mem::replace(&mut self.recording, true) {
+    /// Sin grabación (Windows N) no hay que ocupar sus teclas.
+    fn hotkey_to_use(&self, kind: Kind) -> Option<Hotkey> {
+        let usable = kind != Kind::Video || nibshot_win::video::available();
+        self.settings.hotkey(kind).filter(|_| usable)
+    }
+
+    /// Espera las teclas nuevas de una acción. Pulsar otra vez lo cancela.
+    pub(crate) fn record_keys(&mut self, command: Command, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.recording.take().is_some() {
             return;
         }
-        cx.notify();
+        match command {
+            Command::Capture(kind) => self.record_hotkey(kind, cx),
+            // Llegarán a `key_down`.
+            _ => self.recording = Some(command),
+        }
+    }
+
+    fn record_hotkey(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        let Some(agent) = self.agent else { return };
+        self.recording = Some(Command::Capture(kind));
         cx.spawn(async move |this, cx| {
-            // Suelta el actual, o al pulsarlo haría una captura.
-            cx.background_spawn(async move { agent.set_hotkey(None) })
-                .await;
+            // Suelta los actuales, o al pulsarlos harían una captura.
+            cx.background_spawn(async move {
+                for kind in KINDS {
+                    agent.set_hotkey(kind, None);
+                }
+            })
+            .await;
             let new = wait_for_keys(&this, cx).await;
-            let old = this.update(cx, |this, _| this.settings.hotkey);
-            let Ok(old) = old else { return };
-            let (accepted, works) = cx
+            let accepted = cx
                 .background_spawn(async move {
-                    let accepted = new.is_some_and(|new| agent.set_hotkey(Some(new)));
-                    (accepted, accepted || agent.set_hotkey(Some(old)))
+                    new.is_some_and(|new| {
+                        let accepted = agent.set_hotkey(kind, Some(new));
+                        agent.set_hotkey(kind, None);
+                        accepted
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.recording = false;
-                this.hotkey_works = works;
+                this.recording = None;
                 match new {
-                    Some(new) if accepted => this.set(|s| s.hotkey = new, cx),
+                    Some(new) if accepted => {
+                        let command = Command::Capture(kind);
+                        this.free_keys(&new.label(), command, cx);
+                        this.set(|s| s.set_hotkey(kind, Some(new)), cx);
+                    }
                     Some(new) => this.say(new.refusal(), cx),
                     None => cx.notify(),
                 }
+                this.apply_hotkeys(cx);
             });
         })
         .detach();
+    }
+
+    /// Una tecla mientras se espera el atajo de `command`.
+    pub(crate) fn record_key(
+        &mut self,
+        command: Command,
+        keystroke: &Keystroke,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+        let global = matches!(command, Command::Capture(_));
+        match keystroke.key.as_str() {
+            "escape" => self.recording = None,
+            "backspace" => {
+                self.recording = None;
+                self.set(
+                    |s| match command {
+                        // Al dejar de esperar, `record_hotkey` aplica el cambio.
+                        Command::Capture(kind) => s.set_hotkey(kind, None),
+                        _ => s.set_shortcut(command, None),
+                    },
+                    cx,
+                );
+            }
+            _ if global => {}
+            _ => {
+                let new = Shortcut::pressed(keystroke);
+                if keystroke.modifiers.platform || !new.is_allowed() {
+                    let text = t("Esa tecla ya tiene un uso fijo", "That key has a fixed use");
+                    return self.say(text, cx);
+                }
+                self.recording = None;
+                self.free_keys(&new.label(), command, cx);
+                self.set(|s| s.set_shortcut(command, Some(new)), cx);
+            }
+        }
+    }
+
+    /// Quita unas teclas a quien las tuviera, y lo dice.
+    fn free_keys(&mut self, label: &str, command: Command, cx: &mut Context<Self>) {
+        while let Some(other) = self.settings.user_of(label, command) {
+            match other {
+                Command::Capture(kind) => self.settings.set_hotkey(kind, None),
+                _ => self.settings.set_shortcut(other, None),
+            }
+            if matches!(other, Command::Capture(_)) && !matches!(command, Command::Capture(_)) {
+                self.apply_hotkeys(cx);
+            }
+            let name = command_name(other);
+            self.say(
+                tr!(
+                    "{label} era de «{name}», que se queda sin atajo",
+                    "{label} belonged to “{name}”, which now has no shortcut"
+                ),
+                cx,
+            );
+        }
+    }
+
+    pub(crate) fn reset_keys(&mut self, cx: &mut Context<Self>) {
+        self.recording = None;
+        self.set(Settings::reset_keys, cx);
+        self.apply_hotkeys(cx);
     }
 
     /// Qué hacer con la X: quedarse en la bandeja o salir. Devuelve si la ventana se cierra.
@@ -284,11 +382,20 @@ impl Editor {
         self.close_settings(cx);
         agent::set_editor(0);
         self.placement = Some(window.window_bounds());
+        self.commit_name();
+        self.keep_copy(cx);
+        self.window_closed = true;
         self.rest();
         if !self.settings.told_background {
             self.set(|s| s.told_background = true, cx);
-            let hotkey = self.settings.hotkey.label();
-            let text = if self.settings.tray_icon {
+            let hotkey = self.settings.keys_label(Command::Capture(Kind::Image));
+            let text = if hotkey.is_empty() {
+                t(
+                    "Ábrelo desde el menú Inicio o su icono.",
+                    "Open it from the Start menu or its icon.",
+                )
+                .into()
+            } else if self.settings.tray_icon {
                 tr!(
                     "Pulsa {hotkey} para capturar, o haz clic en este icono para abrirlo.",
                     "Press {hotkey} to capture, or click this icon to open it."
@@ -326,8 +433,14 @@ impl Editor {
     }
 
     pub(crate) fn quit(&mut self, cx: &mut Context<Self>) {
+        self.commit_name();
+        self.keep_copy(cx);
+        let copying = self.copying.take();
         let agent = self.agent.take();
         cx.spawn(async move |_, cx| {
+            if let Some(copying) = copying {
+                copying.await;
+            }
             if let Some(agent) = agent {
                 cx.background_spawn(async move { agent.stop() }).await;
             }
@@ -343,7 +456,7 @@ async fn wait_for_keys(this: &WeakEntity<Editor>, cx: &mut AsyncApp) -> Option<H
     let recorder = Recorder::start();
     loop {
         cx.background_executor().timer(tick).await;
-        if !this.update(cx, |this, _| this.recording).ok()? {
+        if !this.update(cx, |this, _| this.recording.is_some()).ok()? {
             return None;
         }
         match recorder.poll() {

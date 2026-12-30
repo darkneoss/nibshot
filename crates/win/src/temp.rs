@@ -17,6 +17,23 @@ pub fn write(file_name: &str, bytes: &[u8]) -> Result<PathBuf> {
     write_in(&root(), file_name, bytes)
 }
 
+/// Un sitio para un archivo con ese nombre exacto, que aún no existe.
+pub fn reserve(file_name: &str) -> Result<PathBuf> {
+    reserve_in(&root(), file_name)
+}
+
+/// El mismo archivo con otro nombre, sin gastar más disco si se puede.
+pub fn renamed(path: &Path, file_name: &str) -> Result<PathBuf> {
+    if path.file_name().is_some_and(|name| name == file_name) {
+        return Ok(path.to_path_buf());
+    }
+    let new = reserve(file_name)?;
+    if fs::hard_link(path, &new).is_err() {
+        fs::copy(path, &new)?;
+    }
+    Ok(new)
+}
+
 /// Borra lo de hace más de un día. Llamar al abrir la app, nunca al soltar:
 /// el destino puede seguir leyendo el archivo.
 pub fn clean_old() {
@@ -24,12 +41,16 @@ pub fn clean_old() {
 }
 
 fn write_in(root: &Path, file_name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let path = reserve_in(root, file_name)?;
+    fs::write(&path, bytes)?;
+    Ok(path)
+}
+
+fn reserve_in(root: &Path, file_name: &str) -> Result<PathBuf> {
     let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let folder = root.join(format!("{unique}-{}", std::process::id()));
     fs::create_dir_all(&folder)?;
-    let path = folder.join(file_name);
-    fs::write(&path, bytes)?;
-    Ok(path)
+    Ok(folder.join(file_name))
 }
 
 fn clean_older_than(root: &Path, max_age: Duration) {
