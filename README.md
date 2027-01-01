@@ -2,6 +2,18 @@
 
 **Capture, annotate and drag it anywhere.** A small, native Windows app for screenshots. Everything stays on your computer.
 
+<p align="center">
+  <a href="https://apps.microsoft.com/detail/9P1RBSLL42QM"><img src="https://img.shields.io/badge/Get_it_free-Microsoft_Store-FFB833?style=for-the-badge" alt="Get it free from the Microsoft Store" height="40"></a>
+  <a href="https://ko-fi.com/godintools"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white" alt="Buy me a coffee on Ko-fi" height="40"></a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Windows_10_%7C_11-x64-4A4F5C" alt="Windows 10 and 11, x64">
+  <img src="https://img.shields.io/badge/written_in-Rust-4A4F5C?logo=rust&logoColor=white" alt="Written in Rust">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4A4F5C" alt="MIT license"></a>
+  <a href="PRIVACY.md"><img src="https://img.shields.io/badge/telemetry-none-4A4F5C" alt="No telemetry"></a>
+</p>
+
 ![Nibshot](docs/nibshot-en.png)
 
 [Español más abajo](#español)
@@ -38,6 +50,11 @@ The code comments are in Spanish. `crates/core` holds the drawing logic, `crates
 
 **Captura, anota y arrastra a donde quieras.** Una app pequeña y nativa de Windows para tus capturas. Todo se queda en tu equipo.
 
+<p align="center">
+  <a href="https://apps.microsoft.com/detail/9P1RBSLL42QM"><img src="https://img.shields.io/badge/Desc%C3%A1rgala_gratis-Microsoft_Store-FFB833?style=for-the-badge" alt="Descárgala gratis en la Microsoft Store" height="40"></a>
+  <a href="https://ko-fi.com/godintools"><img src="https://img.shields.io/badge/Inv%C3%ADtame_un_caf%C3%A9-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white" alt="Invítame un café en Ko-fi" height="40"></a>
+</p>
+
 ![Nibshot en español](docs/nibshot-es.png)
 
 - Captura una zona o una ventana con un atajo global (Ctrl + Impr Pant) y una lupa para el píxel exacto.
@@ -53,6 +70,12 @@ The code comments are in Spanish. `crates/core` holds the drawing logic, `crates
 - Sin cuentas, sin telemetría y sin conexión. Mira la [política de privacidad](PRIVACY.md).
 
 Para compilarla: `cargo build --release -p nibshot`, con Rust y las Build Tools de C++ de Visual Studio.
+
+## Support / Apoyo
+
+Nibshot is free. If it helps you, you can [buy me a coffee on Ko-fi](https://ko-fi.com/godintools).
+
+Nibshot es gratis. Si te sirve, puedes [invitarme un café en Ko-fi](https://ko-fi.com/godintools).
 
 ## License / Licencia
 
