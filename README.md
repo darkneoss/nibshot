@@ -71,12 +71,6 @@ The code comments are in Spanish. `crates/core` holds the drawing logic, `crates
 
 Para compilarla: `cargo build --release -p nibshot`, con Rust y las Build Tools de C++ de Visual Studio.
 
-## Support / Apoyo
-
-Nibshot is free. If it helps you, you can [buy me a coffee on Ko-fi](https://ko-fi.com/godintools).
-
-Nibshot es gratis. Si te sirve, puedes [invitarme un café en Ko-fi](https://ko-fi.com/godintools).
-
 ## License / Licencia
 
 [MIT](LICENSE)
